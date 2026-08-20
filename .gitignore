@@ -1,0 +1,9 @@
+build/
+
+# Fetched by scripts/fetch-onnxruntime.sh and embedded at build time.
+internal/ortlib/lib/linux-x64/libonnxruntime.so
+internal/ortlib/lib/win-x64/onnxruntime.dll
+
+# cmd/meeting-recorder/rsrc_windows_amd64.syso is deliberately NOT ignored:
+# committing it means a Windows build picks up the icon, manifest and version
+# info with no extra tooling. Regenerate it with `make winres`.
