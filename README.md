@@ -1,5 +1,7 @@
 # Meeting Recorder
 
+*This is personal software provided without guarantee, and was almost entirely vibe coded to solve a specific need. Use at your own risk*
+
 A system tray app that records your microphone **and** your computer's audio
 output, then transcribes both locally with NVIDIA's
 [Parakeet TDT 0.6b v3](https://huggingface.co/nvidia/parakeet-tdt-0.6b-v3)
@@ -415,6 +417,39 @@ audio. `cmd/diarise-file -preset dihard3` compares them without rebuilding.
   `scripts/fetch-onnxruntime.sh`.
 - Parakeet v3 is multilingual (25 European languages) and auto-detects; it does
   not take a language hint through this app.
+
+## Releases
+
+`.github/workflows/release.yml` builds both executables and attaches them to
+the GitHub release. Publishing a release tagged `v1.2.3` runs it, and it:
+
+1. installs mingw-w64 and the OpenGL/windowing headers Fyne needs
+2. runs `make deps` — the ONNX Runtime libraries are gitignored, so they must
+   be fetched before anything is built
+3. runs the tests, before spending time on two compiles
+4. builds `meeting-recorder-1.2.3-linux-amd64` and
+   `meeting-recorder-1.2.3-windows-amd64.exe`, stamping the tag as the version
+5. checks each binary is really for the platform it claims
+6. uploads both plus `SHA256SUMS` as workflow artifacts, and attaches the same
+   files to the release
+
+Both targets are cross-compiled from a single Ubuntu runner rather than split
+across a matrix with a native Windows one. `scripts/fetch-onnxruntime.sh` is a
+bash script that downloads the Linux `.so` and the Windows `.dll` together, and
+both get embedded into the executables at build time; splitting the build would
+mean running it twice — once on a runner with no bash — to fetch libraries each
+job would then mostly discard.
+
+To exercise the build without cutting a release, run it from the Actions tab
+(**Release → Run workflow**). That path uploads the artifacts but publishes
+nothing to a release.
+
+The version is whatever `VERSION` is set to, which the workflow passes from the
+tag. Locally that means:
+
+```bash
+make build VERSION=1.2.3-rc1
+```
 
 ## Licensing
 

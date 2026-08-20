@@ -1,0 +1,126 @@
+# Builds the Linux and Windows executables and publishes them.
+#
+# Both targets are cross-compiled from one Ubuntu runner rather than split
+# across a matrix with a native Windows runner. That is deliberate:
+# scripts/fetch-onnxruntime.sh is a bash script that downloads *both* the Linux
+# .so and the Windows .dll in a single pass, and those libraries are embedded
+# into the executable at build time. Splitting the build would mean running
+# that script twice -- once on a runner with no bash -- to fetch libraries each
+# job then mostly throws away.
+name: Release
+
+on:
+  release:
+    types: [published]
+  # Lets the build be exercised without cutting a release. Nothing is published
+  # to a release in this mode; the binaries are left as workflow artifacts.
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Version to stamp into the binaries
+        required: false
+        default: dev
+
+permissions:
+  # Required to attach the built binaries to the release. Everything else stays
+  # at the default read-only.
+  contents: write
+
+jobs:
+  build:
+    name: Build Linux and Windows
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          # Tracks the toolchain the module already declares, so CI and a local
+          # build never drift apart.
+          go-version-file: go.mod
+          cache: true
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            gcc-mingw-w64-x86-64 \
+            libgl1-mesa-dev libxcursor-dev libxrandr-dev libxinerama-dev \
+            libxi-dev libxxf86vm-dev libwayland-dev libxkbcommon-dev
+        # mingw-w64 cross-compiles the Windows binary; the rest are the OpenGL
+        # and windowing headers Fyne needs to compile the settings window. They
+        # are build-time only -- the shipped binaries link against libraries
+        # every desktop already has.
+
+      - name: Fetch ONNX Runtime
+        # Not committed: .gitignore excludes both libraries, so this has to run
+        # before anything is built or internal/ortlib has nothing to embed.
+        run: make deps
+
+      - name: Work out the version
+        id: version
+        run: |
+          set -euo pipefail
+          if [ "${{ github.event_name }}" = "release" ]; then
+            # Tags are conventionally "v1.2.3"; the binaries report "1.2.3".
+            version="${{ github.event.release.tag_name }}"
+            version="${version#v}"
+          else
+            version="${{ inputs.version }}"
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "Building version $version"
+
+      - name: Test
+        # A release must not ship code whose tests fail. This runs before the
+        # builds so a failure costs seconds rather than two full compiles.
+        run: go test ./...
+
+      - name: Build
+        run: |
+          make build VERSION='${{ steps.version.outputs.version }}'
+          make windows VERSION='${{ steps.version.outputs.version }}'
+
+      - name: Collect the binaries
+        id: collect
+        run: |
+          set -euo pipefail
+          version='${{ steps.version.outputs.version }}'
+          mkdir -p dist
+          cp build/meeting-recorder "dist/meeting-recorder-${version}-linux-amd64"
+          cp build/meeting-recorder.exe "dist/meeting-recorder-${version}-windows-amd64.exe"
+
+          # Checksums travel with the binaries so a download can be verified.
+          # Named explicitly rather than globbed with "*", which would race the
+          # SHA256SUMS file being created by the redirect.
+          ( cd dist && sha256sum meeting-recorder-* > SHA256SUMS )
+
+          ls -la dist
+          cat dist/SHA256SUMS
+
+      - name: Sanity-check the binaries
+        run: |
+          set -euo pipefail
+          # Catches the failure that matters most here: a cross-compile that
+          # produced a file for the wrong platform, which no test would notice.
+          file dist/*linux-amd64 | grep -q 'ELF 64-bit.*x86-64'
+          file dist/*windows-amd64.exe | grep -q 'PE32+.*x86-64'
+          # The Linux binary is native to this runner, so it can be run.
+          ./dist/*linux-amd64 -version
+
+      - name: Upload as workflow artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: meeting-recorder-${{ steps.version.outputs.version }}
+          path: dist/
+          if-no-files-found: error
+          retention-days: 90
+
+      - name: Attach to the release
+        if: github.event_name == 'release'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        # The gh CLI is preinstalled on the runner, so the upload needs no
+        # third-party action and nothing beyond the token above.
+        run: gh release upload '${{ github.event.release.tag_name }}' dist/* --clobber
