@@ -1,12 +1,13 @@
-// Package summarise turns a finished transcript into a written summary using
-// any OpenAI-compatible chat completions endpoint.
+// Package llm asks an OpenAI-compatible chat completions endpoint a question
+// about a body of text -- summarising a meeting, or answering something asked
+// of one.
 //
 // It deliberately speaks the plain HTTP API rather than pulling in a vendor
 // SDK: the /chat/completions shape is the one thing OpenAI, Ollama,
 // llama.cpp, vLLM, LM Studio and the various gateways all agree on, and
 // depending on none of them is what lets the user point this at a model
 // running on their own machine.
-package summarise
+package llm
 
 import (
 	"bytes"
@@ -20,7 +21,9 @@ import (
 	"time"
 )
 
-// Config describes the endpoint and the instructions to send it.
+// Config describes the endpoint. What to say to it is per-request, in Request:
+// one endpoint answers summaries and questions alike, and binding a prompt to
+// the client would mean rebuilding it to change the subject.
 type Config struct {
 	// BaseURL is the API root, with or without a trailing slash.
 	BaseURL string
@@ -28,25 +31,42 @@ type Config struct {
 	// APIKey is sent as a bearer token, or omitted entirely when empty --
 	// local servers usually want no Authorization header at all.
 	APIKey string
-	// Prompt is the system prompt.
-	Prompt string
 	// Timeout bounds the whole request, including reading the response.
 	Timeout time.Duration
-	// MaxRunes caps the transcript sent. Zero means DefaultMaxRunes.
+	// MaxRunes caps Request.Context. Zero means DefaultMaxRunes.
 	MaxRunes int
 	// HTTPClient overrides the transport, for tests.
 	HTTPClient *http.Client
 }
 
-// DefaultMaxRunes bounds the transcript so a very long meeting fails with a
-// shortened summary rather than a context-length error from the server. It is
+// Request is one turn: instructions, the material they apply to, and an
+// optional question about that material.
+type Request struct {
+	// System is the system prompt.
+	System string
+	// Context is the bulk material, normally a transcript. It is the only
+	// part that is shortened when the whole is too long to send.
+	Context string
+	// Question is asked of Context. It is sent after Context, separated by a
+	// horizontal rule, and is never shortened -- a truncated question would
+	// be answered confidently and wrongly. Empty means the system prompt
+	// alone says what to do, which is how summarising works.
+	Question string
+}
+
+// questionSeparator divides the context from the question in the user message.
+// The system prompt is expected to describe this layout to the model.
+const questionSeparator = "\n\n---\n\n"
+
+// DefaultMaxRunes bounds the context sent so a very long meeting fails with a
+// shortened answer rather than a context-length error from the server. It is
 // roughly 50k tokens of English, which every model worth pointing this at can
 // take.
 const DefaultMaxRunes = 200_000
 
-// ErrNotConfigured means summarisation was requested without enough settings
-// to attempt it.
-var ErrNotConfigured = errors.New("summarisation is not configured")
+// ErrNotConfigured means the endpoint was used without enough settings to
+// attempt a request.
+var ErrNotConfigured = errors.New("the AI endpoint is not configured")
 
 // Client talks to one endpoint.
 type Client struct {
@@ -103,10 +123,11 @@ type chatResponse struct {
 	} `json:"error"`
 }
 
-// Summarise sends the transcript and returns the model's reply.
-func (c *Client) Summarise(ctx context.Context, transcript string) (string, error) {
-	if strings.TrimSpace(transcript) == "" {
-		return "", errors.New("the transcript is empty")
+// Ask sends the request and returns the model's reply.
+func (c *Client) Ask(ctx context.Context, req Request) (string, error) {
+	user := userMessage(req, c.cfg.MaxRunes)
+	if strings.TrimSpace(user) == "" {
+		return "", errors.New("there is nothing to ask about")
 	}
 
 	// The timeout lives on the context as well as the client so a caller that
@@ -117,24 +138,24 @@ func (c *Client) Summarise(ctx context.Context, transcript string) (string, erro
 	body, err := json.Marshal(chatRequest{
 		Model: c.cfg.Model,
 		Messages: []chatMessage{
-			{Role: "system", Content: c.cfg.Prompt},
-			{Role: "user", Content: clamp(transcript, c.cfg.MaxRunes)},
+			{Role: "system", Content: req.System},
+			{Role: "user", Content: user},
 		},
 	})
 	if err != nil {
-		return "", fmt.Errorf("encode summary request: %w", err)
+		return "", fmt.Errorf("encode request: %w", err)
 	}
 
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.Endpoint(), bytes.NewReader(body))
+	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, c.Endpoint(), bytes.NewReader(body))
 	if err != nil {
-		return "", fmt.Errorf("build summary request: %w", err)
+		return "", fmt.Errorf("build request: %w", err)
 	}
-	req.Header.Set("Content-Type", "application/json")
+	httpReq.Header.Set("Content-Type", "application/json")
 	if key := strings.TrimSpace(c.cfg.APIKey); key != "" {
-		req.Header.Set("Authorization", "Bearer "+key)
+		httpReq.Header.Set("Authorization", "Bearer "+key)
 	}
 
-	resp, err := c.http.Do(req)
+	resp, err := c.http.Do(httpReq)
 	if err != nil {
 		return "", fmt.Errorf("call %s: %w", c.Endpoint(), err)
 	}
@@ -144,7 +165,7 @@ func (c *Client) Summarise(ctx context.Context, transcript string) (string, erro
 	// an API should not stream gigabytes into memory.
 	raw, err := io.ReadAll(io.LimitReader(resp.Body, 8<<20))
 	if err != nil {
-		return "", fmt.Errorf("read summary response: %w", err)
+		return "", fmt.Errorf("read response: %w", err)
 	}
 
 	var parsed chatResponse
@@ -157,7 +178,7 @@ func (c *Client) Summarise(ctx context.Context, transcript string) (string, erro
 		return "", fmt.Errorf("%s: %s", resp.Status, serverMessage(parsed, raw))
 	}
 	if jsonErr != nil {
-		return "", fmt.Errorf("decode summary response: %w", jsonErr)
+		return "", fmt.Errorf("decode response: %w", jsonErr)
 	}
 	if parsed.Error != nil && parsed.Error.Message != "" {
 		return "", errors.New(parsed.Error.Message)
@@ -168,9 +189,23 @@ func (c *Client) Summarise(ctx context.Context, transcript string) (string, erro
 
 	text := strings.TrimSpace(parsed.Choices[0].Message.Content)
 	if text == "" {
-		return "", errors.New("the model returned an empty summary")
+		return "", errors.New("the model returned an empty reply")
 	}
 	return text, nil
+}
+
+// userMessage lays out the user turn: the shortened context, then the question
+// after a rule. Only the context is shortened.
+func userMessage(req Request, maxRunes int) string {
+	context, question := strings.TrimSpace(req.Context), strings.TrimSpace(req.Question)
+	switch {
+	case question == "":
+		return clamp(context, maxRunes)
+	case context == "":
+		return question
+	default:
+		return clamp(context, maxRunes) + questionSeparator + question
+	}
 }
 
 // serverMessage digs the most useful line out of a failed response.

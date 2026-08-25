@@ -10,10 +10,11 @@ output, then transcribes both locally with NVIDIA's
 Recording and transcription are entirely local: the only network access is a
 one-time model download on first launch.
 
-Optionally, a finished transcript can be summarised by an AI model through any
-OpenAI-compatible endpoint. That is the one feature that sends a meeting off
-the machine, it is **off by default**, and pointing it at a local server such
-as Ollama keeps everything on this computer.
+Optionally, a finished transcript can be summarised by an AI model, or asked a
+question, through any OpenAI-compatible endpoint. Those are the only features
+that send a meeting off the machine, neither happens unless you ask, and
+pointing them at a local server such as Ollama keeps everything on this
+computer.
 
 ## What you get
 
@@ -25,6 +26,7 @@ Click **Start recording** in the tray. When you stop, you get a folder in
 ├── transcript.md      readable transcript, timestamped
 ├── transcript.jsonl   one line per utterance, written as it is recognised
 ├── summary.md         AI summary of the meeting (optional)
+├── questions.md       questions you asked about it, and the answers (optional)
 ├── microphone.wav     what you said        (optional)
 └── system.wav         what everyone else said (optional)
 ```
@@ -110,7 +112,8 @@ The tray menu carries everything:
 | --- | --- |
 | **Start / Stop recording** | Toggles capture. The icon turns red while recording. |
 | **Open recordings folder** | Reveals the last session (or `~/Meetings`). |
-| **Settings…** | Opens the settings window: recording options and AI summaries. |
+| **Ask about a meeting…** | Opens a window to put a question to the AI endpoint about any recorded meeting. |
+| **Settings…** | Opens the settings window: recording options, the AI endpoint, summaries and questions. |
 | **Record microphone** | Capture what you say. |
 | **Record system audio** | Capture what comes out of your speakers. |
 | **Keep audio files** | Also save a WAV per source. Turn off to keep only text. |
@@ -120,7 +123,7 @@ Choices persist across launches. While recording, the menu shows elapsed time,
 a running line count, and the most recent line recognised.
 
 Everything except device selection is also available in the settings window,
-which is where the AI summary options live.
+which is where the AI endpoint, summary and question options live.
 
 ### Selecting the right system-audio device
 
@@ -146,6 +149,9 @@ output location, `-threads N` to cap CPU use, `-version` to print the build
 version. Command line flags apply to that run only — they never overwrite the
 choices you made in the tray menu.
 
+There is also `meeting-recorder ask` for questions about past meetings; see
+[asking a question](#asking-a-question).
+
 ### Extra tools
 
 ```bash
@@ -160,11 +166,11 @@ way to check diarisation against audio where you know who talks when. Its
 `-chunk 200` flag feeds the audio in small pieces, exercising the same
 buffering path a live recording uses.
 
-## AI summaries
+## The AI endpoint
 
-When a recording stops, the transcript can be sent to an AI model, which writes
-`summary.md` next to it. This is off until you turn it on, in
-**Settings… → AI Summary**.
+One endpoint serves both AI features: summarising a meeting when it ends, and
+answering a question you ask about one afterwards. It is configured once, in
+**Settings… → AI**.
 
 | Field | Meaning |
 | --- | --- |
@@ -172,11 +178,20 @@ When a recording stops, the transcript can be sent to an AI model, which writes
 | **Model** | The model name that endpoint expects, e.g. `gpt-4o-mini` or `llama3.1`. |
 | **API key** | Sent as a bearer token, or omitted entirely if left empty. |
 | **Timeout** | How long to wait, in seconds. Default 300, because a local model on CPU is slow. |
-| **Prompt** | The system prompt. Leave it empty to use the built-in one. |
 
 **Test connection** sends a one-line throwaway transcript to whatever is
 currently typed into the form, so you can check an endpoint and key before
 saving them.
+
+Nothing is sent anywhere until you either switch summaries on or ask a
+question. Both have their own system prompt on the same tab; leave either
+empty to use the built-in one.
+
+### Summaries
+
+When a recording stops, the transcript can be sent to the model, which writes
+`summary.md` next to it. This is off until you tick **Summarise each meeting
+when it ends**.
 
 While a summary is being written, the tray status line says so — *Summarising
 the last meeting…* — and returns to *Ready* when the file lands. Summarising
@@ -198,6 +213,35 @@ and tells the model the transcript is machine-made so it forgives mis-heard
 words rather than quoting them as fact. Speaker labels are passed through as
 they appear in `transcript.md`, so a diarised recording lets the model
 attribute action items to `Speaker 2`.
+
+### Asking a question
+
+**Ask about a meeting…** in the tray opens a window listing every recorded
+meeting, newest first and already selected. Type a question, press Enter, and
+the transcript and the question go to the same endpoint. The answer appears in
+the window and is appended to `questions.md` in that meeting's folder, along
+with which model produced it.
+
+The same thing from a terminal:
+
+```console
+$ meeting-recorder ask "what did we decide about pricing?"
+$ meeting-recorder ask -meeting standup "who is sending the contract?"
+$ meeting-recorder ask -list
+```
+
+`-meeting` takes a folder name or any part of one — a date, a title, or both.
+With no `-meeting`, the most recent is used. A fragment matching more than one
+meeting is an error naming them rather than a guess: an answer never says which
+meeting it came from, so answering about the wrong one is worse than not
+answering.
+
+The question prompt differs from the summary one in the ways that matter for a
+question: no imposed section structure, and an instruction to say plainly when
+the transcript does not contain the answer.
+
+Neither the window nor the command loads the speech model or opens an audio
+device, so both start instantly and work while a meeting is being recorded.
 
 ### Where the key is stored
 
@@ -265,7 +309,11 @@ loopback ─────┘   16 kHz mono f32  └─ segmenter ─┘      (int
 | `internal/app` | State machine shared by the tray and headless modes |
 | `internal/trayui` | Tray icon and menu |
 | `internal/settingsui` | Fyne settings window, run as its own process |
-| `internal/summarise` | OpenAI-compatible chat completions client |
+| `internal/askui` | Fyne question window, run as its own process |
+| `internal/meetings` | Finds recorded meetings on disk and reads them back |
+| `internal/ask` | Answers a question about one meeting and logs the exchange |
+| `internal/llm` | OpenAI-compatible chat completions client |
+| `internal/appicon` | The window icon shared by both Fyne windows |
 | `internal/modelstore` | First-run model download |
 | `internal/ortlib` | Embeds the ONNX Runtime and extracts it at startup |
 
@@ -275,7 +323,7 @@ binary is ~36 MB and needs nothing installed alongside it.
 
 ## Icons
 
-The tray icons, the settings window's icon and the executable's icon are all
+The tray icons, the Fyne windows' icon and the executable's icon are all
 drawn in code by `scripts/genicons` — a microphone rendered on a 64-unit grid,
 in grey when idle and red while recording. The window and the `.exe` share the
 red one, so the taskbar entry, the title bar and the file all read as the same
@@ -371,20 +419,23 @@ Sortformer's is configured `normalize='NA'` and wants the raw log-mel. Feeding
 one model the other's features fails *silently*: the graph runs happily and
 returns confident nonsense.
 
-### The settings window is a separate process
+### The Fyne windows are separate processes
 
-`meeting-recorder -settings` opens the window, and the tray launches exactly
-that when you click **Settings…**. It is not a window inside the tray process
+`meeting-recorder -settings` and `meeting-recorder -ask-window` open the
+settings and question windows, and the tray launches exactly those when you
+click **Settings…** or **Ask about a meeting…**. Neither is a window inside the tray process
 because systray and Fyne each expect to own the main thread and its event
 loop, and on Windows they want different ones. Rather than restructure the
 tray's event loop around a dialog, the two processes share the settings file:
 the window writes it, and the tray re-reads it when the window exits, then
 brings its own checkboxes back into line.
 
-Two useful consequences: the OpenGL context only exists while the window is
-open, and the settings can be edited on a machine with no working tray at all.
-The tray refuses to open a second window while one is up, so two of them can
-never race to write the same file.
+Two useful consequences: the OpenGL context only exists while a window is
+open, and both windows work on a machine with no working tray at all. The tray
+refuses to open a second copy of either while one is up, so two of them can
+never race to write the same file. The question window needs nothing but the
+settings file and a transcript — no audio device, no ONNX runtime, no speech
+model — which is why it opens instantly even mid-recording.
 
 ## Tuning
 

@@ -35,14 +35,15 @@ const (
 	// winresDir holds the inputs for the Windows resource compiler.
 	winresDir = "winres"
 
-	// settingsAssetDir must sit inside the settingsui package, for the same
-	// go:embed reason as trayAssetDir.
-	settingsAssetDir = "internal/settingsui/assets"
+	// windowAssetDir must sit inside the appicon package, for the same
+	// go:embed reason as trayAssetDir. Every window this program opens takes
+	// its icon from there.
+	windowAssetDir = "internal/appicon/assets"
 
-	// settingsIconSize is what the settings window hands to Fyne, which scales
-	// it for the title bar, the taskbar and the window switcher. One large
-	// size covers every one of those.
-	settingsIconSize = 256
+	// windowIconSize is what a window hands to Fyne, which scales it for the
+	// title bar, the taskbar and the window switcher. One large size covers
+	// every one of those.
+	windowIconSize = 256
 )
 
 // appIconSizes are the resolutions Windows Explorer picks between for the
@@ -101,16 +102,16 @@ func run() error {
 
 	// The settings window carries the same red microphone as the executable,
 	// so the window, its taskbar button and the .exe all read as one app.
-	if err := os.MkdirAll(settingsAssetDir, 0o755); err != nil {
+	if err := os.MkdirAll(windowAssetDir, 0o755); err != nil {
 		return err
 	}
-	if err := writePNG(filepath.Join(settingsAssetDir, "icon.png"),
-		renderMic(settingsIconSize, recordingTint)); err != nil {
+	if err := writePNG(filepath.Join(windowAssetDir, "icon.png"),
+		renderMic(windowIconSize, recordingTint)); err != nil {
 		return err
 	}
 
 	fmt.Printf("wrote tray icons to %s, the window icon to %s and the application icon to %s\n",
-		trayAssetDir, settingsAssetDir, winresDir)
+		trayAssetDir, windowAssetDir, winresDir)
 	return nil
 }
 

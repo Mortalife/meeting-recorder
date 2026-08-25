@@ -6,20 +6,20 @@ import (
 	"testing"
 )
 
-func TestSaveLoadRoundTripsSummary(t *testing.T) {
+func TestSaveLoadRoundTripsAISettings(t *testing.T) {
 	path := Path(t.TempDir())
 
 	want := Defaults()
 	want.Diarise = true
 	want.MicDevice = "Headset"
-	want.Summary = Summary{
-		Enabled:        true,
+	want.LLM = LLM{
 		BaseURL:        "http://localhost:11434/v1",
 		Model:          "llama3.1",
 		APIKey:         "sk-test",
-		Prompt:         "be brief",
 		TimeoutSeconds: 90,
 	}
+	want.Summary = Summary{Enabled: true, Prompt: "be brief"}
+	want.Ask = Ask{Prompt: "answer in one line"}
 
 	if err := Save(path, want); err != nil {
 		t.Fatalf("Save: %v", err)
@@ -99,13 +99,10 @@ func TestLoadFallsBackToDefaults(t *testing.T) {
 }
 
 func TestResolvedFillsDefaults(t *testing.T) {
-	got := Summary{}.Resolved()
+	got := LLM{}.Resolved()
 
 	if got.BaseURL != DefaultBaseURL || got.Model != DefaultModel {
 		t.Errorf("Resolved = %+v, want the default endpoint and model", got)
-	}
-	if got.Prompt != DefaultPrompt {
-		t.Error("Resolved did not supply the default prompt")
 	}
 	if got.TimeoutSeconds != DefaultTimeout {
 		t.Errorf("TimeoutSeconds = %d, want %d", got.TimeoutSeconds, DefaultTimeout)
@@ -113,9 +110,26 @@ func TestResolvedFillsDefaults(t *testing.T) {
 }
 
 func TestResolvedKeepsExplicitValues(t *testing.T) {
-	in := Summary{BaseURL: "http://x/v1", Model: "m", Prompt: "p", TimeoutSeconds: 5}
+	in := LLM{BaseURL: "http://x/v1", Model: "m", TimeoutSeconds: 5}
 	if got := in.Resolved(); got != in {
 		t.Errorf("Resolved = %+v, want the values unchanged", got)
+	}
+}
+
+// Summarising wants a report; a question wants an answer. Defaulting both to
+// one prompt would make every question come back as a four-section summary.
+func TestResolvedPromptsDifferByPurpose(t *testing.T) {
+	if got := (Summary{}).ResolvedPrompt(); got != DefaultPrompt {
+		t.Error("Summary did not supply the default summary prompt")
+	}
+	if got := (Ask{}).ResolvedPrompt(); got != DefaultAskPrompt {
+		t.Error("Ask did not supply the default ask prompt")
+	}
+	if got := (Ask{Prompt: "mine"}).ResolvedPrompt(); got != "mine" {
+		t.Errorf("ResolvedPrompt = %q, want the stored prompt", got)
+	}
+	if DefaultPrompt == DefaultAskPrompt {
+		t.Error("summarising and asking share a prompt")
 	}
 }
 
@@ -123,12 +137,54 @@ func TestResolvedKeepsExplicitValues(t *testing.T) {
 func TestResolvedPrefersEnvironmentKey(t *testing.T) {
 	t.Setenv(APIKeyEnv, "sk-from-env")
 
-	if got := (Summary{APIKey: "sk-from-file"}).Resolved(); got.APIKey != "sk-from-env" {
+	if got := (LLM{APIKey: "sk-from-file"}).Resolved(); got.APIKey != "sk-from-env" {
 		t.Errorf("APIKey = %q, want the environment value", got.APIKey)
 	}
 
 	t.Setenv(APIKeyEnv, "")
-	if got := (Summary{APIKey: "sk-from-file"}).Resolved(); got.APIKey != "sk-from-file" {
+	if got := (LLM{APIKey: "sk-from-file"}).Resolved(); got.APIKey != "sk-from-file" {
 		t.Errorf("APIKey = %q, want the stored value when the env var is empty", got.APIKey)
+	}
+}
+
+// The endpoint used to live inside "summary". A file written then must keep
+// working: the alternative is a user silently losing their key and model.
+func TestLoadMigratesTheEndpointOutOfSummary(t *testing.T) {
+	path := Path(t.TempDir())
+	old := `{"use_mic":true,"summary":{"enabled":true,"base_url":"http://localhost:11434/v1",` +
+		`"model":"llama3.1","api_key":"sk-old","prompt":"be brief","timeout_seconds":90}}`
+	if err := os.WriteFile(path, []byte(old), 0o600); err != nil {
+		t.Fatalf("seed: %v", err)
+	}
+
+	got := Load(path)
+	want := LLM{BaseURL: "http://localhost:11434/v1", Model: "llama3.1", APIKey: "sk-old", TimeoutSeconds: 90}
+	if got.LLM != want {
+		t.Errorf("LLM = %+v, want %+v", got.LLM, want)
+	}
+	if !got.Summary.Enabled || got.Summary.Prompt != "be brief" {
+		t.Errorf("Summary = %+v, want the stored flag and prompt", got.Summary)
+	}
+
+	// Saving rewrites it in the new shape, and reloading must not regress.
+	if err := Save(path, got); err != nil {
+		t.Fatalf("Save: %v", err)
+	}
+	if again := Load(path); again != got {
+		t.Errorf("Load after Save = %+v, want %+v", again, got)
+	}
+}
+
+// A file already in the new shape must not have the old block read over it.
+func TestLoadPrefersTheNewEndpointBlock(t *testing.T) {
+	path := Path(t.TempDir())
+	both := `{"llm":{"base_url":"http://new/v1","model":"new"},` +
+		`"summary":{"enabled":true,"base_url":"http://old/v1","model":"old"}}`
+	if err := os.WriteFile(path, []byte(both), 0o600); err != nil {
+		t.Fatalf("seed: %v", err)
+	}
+
+	if got := Load(path); got.LLM.BaseURL != "http://new/v1" || got.LLM.Model != "new" {
+		t.Errorf("LLM = %+v, want the new block to win", got.LLM)
 	}
 }

@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"meeting-recorder/internal/app"
+	"meeting-recorder/internal/askui"
 	"meeting-recorder/internal/audio"
 	"meeting-recorder/internal/paths"
 	"meeting-recorder/internal/recorder"
@@ -28,10 +29,21 @@ import (
 var version = "dev"
 
 func main() {
+	// Subcommands are matched before the flags are parsed: "ask" has its own
+	// options, and none of the recorder's -mic/-diarise flags mean anything to
+	// it.
+	if len(os.Args) > 1 && os.Args[1] == "ask" {
+		if err := runAsk(os.Args[2:]); err != nil {
+			fatal(err)
+		}
+		return
+	}
+
 	var (
 		showVersion = flag.Bool("version", false, "print the version and exit")
 		headless    = flag.Bool("headless", false, "record from the terminal instead of the system tray")
 		settingsWin = flag.Bool("settings", false, "open the settings window and exit")
+		askWin      = flag.Bool("ask-window", false, "open the question window and exit")
 		title       = flag.String("title", "Meeting", "name for the recording (headless mode)")
 		outDir      = flag.String("out", "", "where to save recordings (default: ~/Meetings)")
 		modelDir    = flag.String("models", "", "model directory (default: user cache)")
@@ -47,16 +59,20 @@ func main() {
 		return
 	}
 
-	// The settings window is its own process -- this is the mode the tray
-	// re-executes itself in. It touches nothing but the settings file, so it
-	// runs before the audio engine or any model is opened, and can be launched
-	// by hand on a machine with no tray at all.
-	if *settingsWin {
+	// The settings and question windows are their own processes -- these are
+	// the modes the tray re-executes itself in. Neither touches an audio
+	// device or a model, so they run before the engine is opened, and either
+	// can be launched by hand on a machine with no tray at all.
+	if *settingsWin || *askWin {
 		configDir, err := paths.ConfigDir()
 		if err != nil {
 			fatal(err)
 		}
-		settingsui.Run(configDir)
+		if *askWin {
+			askui.Run(configDir)
+		} else {
+			settingsui.Run(configDir)
+		}
 		return
 	}
 

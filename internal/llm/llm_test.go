@@ -1,4 +1,4 @@
-package summarise
+package llm
 
 import (
 	"context"
@@ -13,10 +13,14 @@ import (
 )
 
 func testConfig(url string) Config {
-	return Config{BaseURL: url, Model: "test-model", Prompt: "summarise", Timeout: 5 * time.Second}
+	return Config{BaseURL: url, Model: "test-model", Timeout: 5 * time.Second}
 }
 
-func TestSummariseSendsPromptAndTranscript(t *testing.T) {
+func summaryRequest(transcript string) Request {
+	return Request{System: "summarise", Context: transcript}
+}
+
+func TestAskSendsPromptAndContext(t *testing.T) {
 	var got chatRequest
 	var auth string
 
@@ -41,12 +45,12 @@ func TestSummariseSendsPromptAndTranscript(t *testing.T) {
 		t.Fatalf("New: %v", err)
 	}
 
-	out, err := c.Summarise(context.Background(), "Alice: hello")
+	out, err := c.Ask(context.Background(), summaryRequest("Alice: hello"))
 	if err != nil {
-		t.Fatalf("Summarise: %v", err)
+		t.Fatalf("Ask: %v", err)
 	}
 	if out != "## Summary\nIt went well." {
-		t.Errorf("summary = %q, want the trimmed content", out)
+		t.Errorf("reply = %q, want the trimmed content", out)
 	}
 	if auth != "Bearer sk-secret" {
 		t.Errorf("Authorization = %q, want a bearer token", auth)
@@ -57,13 +61,57 @@ func TestSummariseSendsPromptAndTranscript(t *testing.T) {
 	if len(got.Messages) != 2 ||
 		got.Messages[0].Role != "system" || got.Messages[0].Content != "summarise" ||
 		got.Messages[1].Role != "user" || got.Messages[1].Content != "Alice: hello" {
-		t.Errorf("messages = %+v, want the prompt then the transcript", got.Messages)
+		t.Errorf("messages = %+v, want the prompt then the context", got.Messages)
+	}
+}
+
+// The question rides in the same user turn as the transcript, after a rule the
+// system prompt tells the model to expect.
+func TestAskPutsQuestionAfterContext(t *testing.T) {
+	var got chatRequest
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		json.Unmarshal(body, &got)
+		io.WriteString(w, `{"choices":[{"message":{"content":"Pricing."}}]}`)
+	}))
+	defer srv.Close()
+
+	c, _ := New(testConfig(srv.URL))
+	if _, err := c.Ask(context.Background(), Request{
+		System:   "answer",
+		Context:  "Alice: we settled on pricing",
+		Question: "What was decided?",
+	}); err != nil {
+		t.Fatalf("Ask: %v", err)
+	}
+
+	user := got.Messages[1].Content
+	if !strings.HasPrefix(user, "Alice: we settled on pricing") {
+		t.Errorf("user message = %q, want the transcript first", user)
+	}
+	if !strings.HasSuffix(user, "What was decided?") {
+		t.Errorf("user message = %q, want the question last", user)
+	}
+}
+
+// A long transcript is shortened; the question must survive whole, because a
+// truncated question is answered confidently and wrongly.
+func TestAskNeverShortensTheQuestion(t *testing.T) {
+	question := "Did anyone mention the renewal date?"
+	req := Request{Context: strings.Repeat("a", 500), Question: question}
+
+	user := userMessage(req, 100)
+	if !strings.HasSuffix(user, question) {
+		t.Errorf("user message = %q, want the whole question at the end", user)
+	}
+	if !strings.Contains(user, "omitted") {
+		t.Error("the context was not shortened")
 	}
 }
 
 // A local server that authenticates nothing must not receive an empty bearer
 // token, which some of them reject outright.
-func TestSummariseOmitsEmptyAPIKey(t *testing.T) {
+func TestAskOmitsEmptyAPIKey(t *testing.T) {
 	seen := true
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		_, seen = r.Header["Authorization"]
@@ -72,15 +120,15 @@ func TestSummariseOmitsEmptyAPIKey(t *testing.T) {
 	defer srv.Close()
 
 	c, _ := New(testConfig(srv.URL))
-	if _, err := c.Summarise(context.Background(), "hi"); err != nil {
-		t.Fatalf("Summarise: %v", err)
+	if _, err := c.Ask(context.Background(), summaryRequest("hi")); err != nil {
+		t.Fatalf("Ask: %v", err)
 	}
 	if seen {
 		t.Error("Authorization header was sent despite no API key")
 	}
 }
 
-func TestSummariseReportsServerError(t *testing.T) {
+func TestAskReportsServerError(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusUnauthorized)
 		io.WriteString(w, `{"error":{"message":"Incorrect API key provided"}}`)
@@ -88,9 +136,9 @@ func TestSummariseReportsServerError(t *testing.T) {
 	defer srv.Close()
 
 	c, _ := New(testConfig(srv.URL))
-	_, err := c.Summarise(context.Background(), "hi")
+	_, err := c.Ask(context.Background(), summaryRequest("hi"))
 	if err == nil {
-		t.Fatal("Summarise succeeded, want an error")
+		t.Fatal("Ask succeeded, want an error")
 	}
 	if !strings.Contains(err.Error(), "Incorrect API key provided") {
 		t.Errorf("error = %v, want the server's explanation", err)
@@ -101,7 +149,7 @@ func TestSummariseReportsServerError(t *testing.T) {
 }
 
 // A proxy or a wrong URL answers with HTML. The status must still surface.
-func TestSummariseReportsNonJSONFailure(t *testing.T) {
+func TestAskReportsNonJSONFailure(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusBadGateway)
 		io.WriteString(w, "<html>Bad Gateway</html>")
@@ -109,21 +157,21 @@ func TestSummariseReportsNonJSONFailure(t *testing.T) {
 	defer srv.Close()
 
 	c, _ := New(testConfig(srv.URL))
-	_, err := c.Summarise(context.Background(), "hi")
+	_, err := c.Ask(context.Background(), summaryRequest("hi"))
 	if err == nil || !strings.Contains(err.Error(), "502") {
 		t.Fatalf("error = %v, want the 502 status", err)
 	}
 }
 
-func TestSummariseRejectsEmptyChoices(t *testing.T) {
+func TestAskRejectsEmptyChoices(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		io.WriteString(w, `{"choices":[]}`)
 	}))
 	defer srv.Close()
 
 	c, _ := New(testConfig(srv.URL))
-	if _, err := c.Summarise(context.Background(), "hi"); err == nil {
-		t.Fatal("Summarise succeeded on an empty choices list")
+	if _, err := c.Ask(context.Background(), summaryRequest("hi")); err == nil {
+		t.Fatal("Ask succeeded on an empty choices list")
 	}
 }
 
@@ -179,9 +227,9 @@ func TestClampKeepsHeadAndTail(t *testing.T) {
 	}
 }
 
-func TestSummariseRejectsEmptyTranscript(t *testing.T) {
+func TestAskRejectsEmptyRequest(t *testing.T) {
 	c, _ := New(testConfig("http://127.0.0.1:0"))
-	if _, err := c.Summarise(context.Background(), "   \n "); err == nil {
-		t.Fatal("Summarise accepted an empty transcript")
+	if _, err := c.Ask(context.Background(), Request{System: "summarise", Context: "   \n "}); err == nil {
+		t.Fatal("Ask accepted a request with nothing to ask about")
 	}
 }

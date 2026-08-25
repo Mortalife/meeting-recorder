@@ -7,13 +7,11 @@ import (
 	"os"
 	"path/filepath"
 
+	"meeting-recorder/internal/llm"
+	"meeting-recorder/internal/meetings"
 	"meeting-recorder/internal/recorder"
 	"meeting-recorder/internal/settings"
-	"meeting-recorder/internal/summarise"
 )
-
-// SummaryFile is written next to the transcript it describes.
-const SummaryFile = "summary.md"
 
 // SummaryEnabled reports whether a finished recording should be summarised.
 // Callers check this before doing the work so that the common case -- the
@@ -36,15 +34,15 @@ func (a *App) Summarise(ctx context.Context, res recorder.Result) (string, error
 	}
 
 	a.mu.RLock()
-	cfg := a.settings.Summary.Resolved()
+	endpoint := a.settings.LLM.Resolved()
+	prompt := a.settings.Summary.ResolvedPrompt()
 	a.mu.RUnlock()
 
-	client, err := summarise.New(summarise.Config{
-		BaseURL: cfg.BaseURL,
-		Model:   cfg.Model,
-		APIKey:  cfg.APIKey,
-		Prompt:  cfg.Prompt,
-		Timeout: cfg.Timeout(),
+	client, err := llm.New(llm.Config{
+		BaseURL: endpoint.BaseURL,
+		Model:   endpoint.Model,
+		APIKey:  endpoint.APIKey,
+		Timeout: endpoint.Timeout(),
 	})
 	if err != nil {
 		return "", err
@@ -60,13 +58,16 @@ func (a *App) Summarise(ctx context.Context, res recorder.Result) (string, error
 	a.setSummarising(true)
 	defer a.setSummarising(false)
 
-	text, err := client.Summarise(ctx, string(transcript))
+	text, err := client.Ask(ctx, llm.Request{System: prompt, Context: string(transcript)})
 	if err != nil {
 		return "", fmt.Errorf("summarise: %w", err)
 	}
 
-	path := filepath.Join(res.Dir, SummaryFile)
-	if err := os.WriteFile(path, []byte(summaryDocument(cfg, text)), 0o644); err != nil {
+	// The name comes from internal/meetings, which is what looks for it later:
+	// writing one name and searching for another would leave every summary
+	// invisible to the question window's list.
+	path := filepath.Join(res.Dir, meetings.SummaryFile)
+	if err := os.WriteFile(path, []byte(summaryDocument(endpoint, text)), 0o644); err != nil {
 		return "", fmt.Errorf("write summary: %w", err)
 	}
 	return path, nil
@@ -83,9 +84,9 @@ func (a *App) setSummarising(on bool) {
 // summaryDocument frames the model's reply. The model and endpoint are
 // recorded because a summary is a second-hand account of the meeting, and six
 // months later it matters which model wrote it.
-func summaryDocument(cfg settings.Summary, text string) string {
+func summaryDocument(endpoint settings.LLM, text string) string {
 	return fmt.Sprintf("%s\n\n---\n\n_Summarised by `%s` via %s from the transcript in this folder._\n",
-		text, cfg.Model, cfg.BaseURL)
+		text, endpoint.Model, endpoint.BaseURL)
 }
 
 // SummariseInBackground runs Summarise without blocking the caller, reporting

@@ -1,0 +1,204 @@
+// Package meetings finds recorded meetings on disk.
+//
+// The recorder writes one folder per session, named "2006-01-02 1504 Title",
+// holding transcript.md, transcript.jsonl and optionally summary.md and the
+// audio. That convention is written by internal/recorder and read here, and
+// this package is the only place that knows how to read it back.
+package meetings
+
+import (
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"sort"
+	"strings"
+	"time"
+
+	"meeting-recorder/internal/paths"
+)
+
+// dirLayout is the timestamp prefix the recorder gives a session folder.
+const dirLayout = "2006-01-02 1504"
+
+// TranscriptFile and SummaryFile are the documents inside a session folder.
+const (
+	TranscriptFile = "transcript.md"
+	SummaryFile    = "summary.md"
+)
+
+// ErrNoMeetings means the recordings folder holds nothing to ask about.
+var ErrNoMeetings = errors.New("there are no recorded meetings yet")
+
+// ErrNotFound means no meeting matched a query.
+var ErrNotFound = errors.New("no meeting matches that")
+
+// Meeting is one recorded session.
+type Meeting struct {
+	// Dir is the absolute path to the session folder.
+	Dir string
+	// Title is the name the meeting was recorded under, without the date.
+	Title string
+	// Started is when the recording began, taken from the folder name, or
+	// from the folder's modification time when it has been renamed.
+	Started time.Time
+	// HasSummary reports that summary.md was written.
+	HasSummary bool
+}
+
+// Name is the session folder's name, which is what a user types to select it.
+func (m Meeting) Name() string { return filepath.Base(m.Dir) }
+
+// Path locates a file inside the session folder.
+func (m Meeting) Path(name string) string { return filepath.Join(m.Dir, name) }
+
+// Label is a one-line description for a menu or a list.
+func (m Meeting) Label() string {
+	return fmt.Sprintf("%s — %s", m.Started.Format("2 Jan 2006, 15:04"), m.Title)
+}
+
+// Transcript reads the readable transcript.
+func (m Meeting) Transcript() (string, error) {
+	data, err := os.ReadFile(m.Path(TranscriptFile))
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return "", fmt.Errorf("%q has no transcript to read", m.Name())
+		}
+		return "", fmt.Errorf("read transcript: %w", err)
+	}
+	if strings.TrimSpace(string(data)) == "" {
+		return "", fmt.Errorf("the transcript of %q is empty", m.Name())
+	}
+	return string(data), nil
+}
+
+// List returns every meeting under root, newest first.
+//
+// A folder qualifies by containing a transcript, not by being named correctly:
+// a user who renames "2026-08-25 1430 Standup" to "Pricing call" has not
+// stopped it being a meeting, so the name is parsed when it can be and the
+// folder's own timestamp is used when it cannot.
+func List(root string) ([]Meeting, error) {
+	entries, err := os.ReadDir(root)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, ErrNoMeetings
+		}
+		return nil, fmt.Errorf("read recordings folder: %w", err)
+	}
+
+	var found []Meeting
+	for _, e := range entries {
+		if !e.IsDir() {
+			continue
+		}
+		dir := filepath.Join(root, e.Name())
+		if _, err := os.Stat(filepath.Join(dir, TranscriptFile)); err != nil {
+			continue
+		}
+		found = append(found, describe(dir, e.Name()))
+	}
+	if len(found) == 0 {
+		return nil, ErrNoMeetings
+	}
+
+	sort.Slice(found, func(i, j int) bool {
+		if found[i].Started.Equal(found[j].Started) {
+			return found[i].Name() > found[j].Name()
+		}
+		return found[i].Started.After(found[j].Started)
+	})
+	return found, nil
+}
+
+// describe reads what the folder name and its contents say about a session.
+func describe(dir, name string) Meeting {
+	m := Meeting{Dir: dir, Title: name}
+
+	if len(name) >= len(dirLayout) {
+		if started, err := time.ParseInLocation(dirLayout, name[:len(dirLayout)], time.Local); err == nil {
+			m.Started = started
+			m.Title = strings.TrimSpace(name[len(dirLayout):])
+			if m.Title == "" {
+				m.Title = "Meeting"
+			}
+		}
+	}
+	if m.Started.IsZero() {
+		if info, err := os.Stat(dir); err == nil {
+			m.Started = info.ModTime()
+		}
+	}
+	if _, err := os.Stat(filepath.Join(dir, SummaryFile)); err == nil {
+		m.HasSummary = true
+	}
+	return m
+}
+
+// Latest is the most recent meeting.
+func Latest(root string) (Meeting, error) {
+	all, err := List(root)
+	if err != nil {
+		return Meeting{}, err
+	}
+	return all[0], nil
+}
+
+// Find selects one meeting by folder name or by a fragment of it -- a date, a
+// title, or both. An empty query, or "latest", means the most recent.
+//
+// An ambiguous fragment is an error naming the candidates rather than a guess.
+// Answering a question about the wrong meeting is worse than not answering it,
+// because nothing in the answer says which meeting it came from.
+func Find(root, query string) (Meeting, error) {
+	query = strings.TrimSpace(query)
+	if query == "" || strings.EqualFold(query, "latest") || strings.EqualFold(query, "last") {
+		return Latest(root)
+	}
+
+	all, err := List(root)
+	if err != nil {
+		return Meeting{}, err
+	}
+
+	for _, m := range all {
+		if strings.EqualFold(m.Name(), query) {
+			return m, nil
+		}
+	}
+
+	var matched []Meeting
+	needle := strings.ToLower(query)
+	for _, m := range all {
+		if strings.Contains(strings.ToLower(m.Name()), needle) {
+			matched = append(matched, m)
+		}
+	}
+	switch len(matched) {
+	case 0:
+		return Meeting{}, fmt.Errorf("%w: %q", ErrNotFound, query)
+	case 1:
+		return matched[0], nil
+	default:
+		return Meeting{}, fmt.Errorf("%q matches %d meetings: %s",
+			query, len(matched), strings.Join(names(matched), ", "))
+	}
+}
+
+func names(ms []Meeting) []string {
+	out := make([]string, len(ms))
+	for i, m := range ms {
+		out[i] = m.Name()
+	}
+	return out
+}
+
+// Root is where recordings live: the folder the user configured, or the
+// default. It is here rather than in each caller so the tray, the question
+// window and the command line can never disagree about where to look.
+func Root(configured string) (string, error) {
+	if strings.TrimSpace(configured) != "" {
+		return configured, nil
+	}
+	return paths.RecordingsDir()
+}

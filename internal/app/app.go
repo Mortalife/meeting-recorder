@@ -14,9 +14,9 @@ import (
 	"meeting-recorder/internal/asr"
 	"meeting-recorder/internal/audio"
 	"meeting-recorder/internal/diar"
+	"meeting-recorder/internal/meetings"
 	"meeting-recorder/internal/modelstore"
 	"meeting-recorder/internal/ortlib"
-	"meeting-recorder/internal/paths"
 	"meeting-recorder/internal/recorder"
 	"meeting-recorder/internal/settings"
 )
@@ -310,13 +310,9 @@ func (a *App) Start(title string) error {
 		return errors.New("already recording")
 	}
 
-	outputDir := current.OutputDir
-	if outputDir == "" {
-		dir, err := paths.RecordingsDir()
-		if err != nil {
-			return err
-		}
-		outputDir = dir
+	outputDir, err := meetings.Root(current.OutputDir)
+	if err != nil {
+		return err
 	}
 
 	mic, err := a.resolveDevice(audio.SourceMic, current.MicDevice, current.UseMic)

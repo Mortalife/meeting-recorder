@@ -82,8 +82,8 @@ func TestSummariseRejectsRecordingWithNoTranscript(t *testing.T) {
 // The document records which model wrote it: a summary is a second-hand
 // account, and later it matters what produced it.
 func TestSummaryDocumentRecordsProvenance(t *testing.T) {
-	cfg := settings.Summary{Model: "llama3.1", BaseURL: "http://localhost:11434/v1"}
-	doc := summaryDocument(cfg, "## Summary\nIt went well.")
+	endpoint := settings.LLM{Model: "llama3.1", BaseURL: "http://localhost:11434/v1"}
+	doc := summaryDocument(endpoint, "## Summary\nIt went well.")
 
 	if !strings.HasPrefix(doc, "## Summary\nIt went well.") {
 		t.Error("the model's reply is not at the top of the document")

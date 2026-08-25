@@ -29,6 +29,7 @@ type Tray struct {
 	toggle   *systray.MenuItem
 	lastLine *systray.MenuItem
 	openDir  *systray.MenuItem
+	askAbout *systray.MenuItem
 	settings *systray.MenuItem
 
 	saveAudio *systray.MenuItem
@@ -48,6 +49,10 @@ type Tray struct {
 	// is when its changes become visible to us. nil means no window is open,
 	// which is also what stops a second one being launched.
 	settingsDone chan error
+	// askDone is the same for the question window. It has its own channel so
+	// the two can be open at once: a question about the last meeting and a
+	// change of model are unrelated, and neither should block the other.
+	askDone chan error
 }
 
 // deviceItem pairs a menu entry with the device it selects. An empty name
@@ -79,6 +84,7 @@ func (t *Tray) onReady() {
 	t.toggle = systray.AddMenuItem("Start recording", "Begin capturing and transcribing")
 	t.toggle.Disable() // enabled once the model is ready
 	t.openDir = systray.AddMenuItem("Open recordings folder", "Show saved transcripts")
+	t.askAbout = systray.AddMenuItem("Ask about a meeting…", "Put a question to the AI endpoint about a recorded meeting")
 	t.settings = systray.AddMenuItem("Settings…", "Recording options and AI summaries")
 
 	systray.AddSeparator()
@@ -148,6 +154,12 @@ func (t *Tray) loop(quit *systray.MenuItem) {
 
 		case <-t.openDir.ClickedCh:
 			t.onOpenDir()
+
+		case <-t.askAbout.ClickedCh:
+			t.onAsk()
+
+		case err := <-t.askDone:
+			t.onAskClosed(err)
 
 		case <-t.settings.ClickedCh:
 			t.onSettings()
@@ -251,7 +263,7 @@ func (t *Tray) onSettings() {
 	if t.settingsDone != nil {
 		return
 	}
-	cmd, err := launchSettingsWindow()
+	cmd, err := launchWindow("-settings")
 	if err != nil {
 		log.Println("settings:", err)
 		return
@@ -261,6 +273,35 @@ func (t *Tray) onSettings() {
 	t.settingsDone = done
 	t.settings.Disable()
 	go func() { done <- cmd.Wait() }()
+}
+
+// onAsk opens the question window. Only one at a time, for the same reason as
+// the settings window: two of them would answer the same question twice and
+// append both to the same log.
+func (t *Tray) onAsk() {
+	if t.askDone != nil {
+		return
+	}
+	cmd, err := launchWindow("-ask-window")
+	if err != nil {
+		log.Println("ask:", err)
+		return
+	}
+
+	done := make(chan error, 1)
+	t.askDone = done
+	t.askAbout.Disable()
+	go func() { done <- cmd.Wait() }()
+}
+
+// onAskClosed re-enables the menu entry. Nothing is reloaded: the question
+// window writes only to the meeting's own folder, never to the settings.
+func (t *Tray) onAskClosed(err error) {
+	t.askDone = nil
+	t.askAbout.Enable()
+	if err != nil {
+		log.Println("question window:", err)
+	}
 }
 
 // onSettingsClosed adopts whatever the window wrote and brings the menu back

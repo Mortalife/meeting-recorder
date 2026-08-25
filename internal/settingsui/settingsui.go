@@ -23,8 +23,9 @@ import (
 	"fyne.io/fyne/v2/layout"
 	"fyne.io/fyne/v2/widget"
 
+	"meeting-recorder/internal/appicon"
+	"meeting-recorder/internal/llm"
 	"meeting-recorder/internal/settings"
-	"meeting-recorder/internal/summarise"
 )
 
 // testTimeout is much shorter than a real summarisation: the test button is
@@ -48,7 +49,7 @@ func Run(configDir string) {
 	// Set on the app as well as the window: the app icon is what the desktop
 	// uses for the taskbar entry and the window switcher, and without it Fyne
 	// falls back to its own logo.
-	icon := appIcon()
+	icon := appicon.Resource()
 	a.SetIcon(icon)
 
 	w := a.NewWindow("Meeting Recorder Settings")
@@ -115,19 +116,22 @@ type form struct {
 	diarise   *widget.Check
 	outputDir *widget.Entry
 
-	enabled *widget.Check
 	baseURL *widget.Entry
 	model   *widget.Entry
 	apiKey  *widget.Entry
-	prompt  *widget.Entry
 	timeout *widget.Entry
+
+	enabled *widget.Check
+	prompt  *widget.Entry
+
+	askPrompt *widget.Entry
 }
 
 func newForm(w fyne.Window, s settings.Settings) *form {
 	f := &form{}
 	f.tabs = container.NewAppTabs(
 		container.NewTabItem("Recording", f.recordingTab(s)),
-		container.NewTabItem("AI Summary", f.summaryTab(w, s)),
+		container.NewTabItem("AI", f.aiTab(w, s)),
 	)
 	return f
 }
@@ -158,37 +162,47 @@ func (f *form) recordingTab(s settings.Settings) fyne.CanvasObject {
 	))
 }
 
-func (f *form) summaryTab(w fyne.Window, s settings.Settings) fyne.CanvasObject {
-	sum := s.Summary
-
-	f.enabled = widget.NewCheck("Summarise each meeting when it ends", nil)
-	f.enabled.SetChecked(sum.Enabled)
+// aiTab configures the one endpoint and the two things asked of it. They share
+// a tab because they share a server, a key and a model: splitting them would
+// mean asking the user to configure the same thing twice.
+func (f *form) aiTab(w fyne.Window, s settings.Settings) fyne.CanvasObject {
+	endpoint, sum, ask := s.LLM, s.Summary, s.Ask
 
 	f.baseURL = widget.NewEntry()
 	f.baseURL.SetPlaceHolder(settings.DefaultBaseURL)
-	f.baseURL.SetText(sum.BaseURL)
+	f.baseURL.SetText(endpoint.BaseURL)
 
 	f.model = widget.NewEntry()
 	f.model.SetPlaceHolder(settings.DefaultModel)
-	f.model.SetText(sum.Model)
+	f.model.SetText(endpoint.Model)
 
 	f.apiKey = widget.NewPasswordEntry()
 	f.apiKey.SetPlaceHolder("leave empty for a local server that needs no key")
-	f.apiKey.SetText(sum.APIKey)
+	f.apiKey.SetText(endpoint.APIKey)
 
 	f.timeout = widget.NewEntry()
 	f.timeout.SetPlaceHolder(strconv.Itoa(settings.DefaultTimeout))
-	if sum.TimeoutSeconds > 0 {
-		f.timeout.SetText(strconv.Itoa(sum.TimeoutSeconds))
+	if endpoint.TimeoutSeconds > 0 {
+		f.timeout.SetText(strconv.Itoa(endpoint.TimeoutSeconds))
 	}
+
+	f.enabled = widget.NewCheck("Summarise each meeting when it ends", nil)
+	f.enabled.SetChecked(sum.Enabled)
 
 	f.prompt = widget.NewMultiLineEntry()
 	f.prompt.Wrapping = fyne.TextWrapWord
 	f.prompt.SetPlaceHolder(settings.DefaultPrompt)
 	f.prompt.SetText(sum.Prompt)
-
 	resetPrompt := widget.NewButton("Restore default prompt", func() {
 		f.prompt.SetText(settings.DefaultPrompt)
+	})
+
+	f.askPrompt = widget.NewMultiLineEntry()
+	f.askPrompt.Wrapping = fyne.TextWrapWord
+	f.askPrompt.SetPlaceHolder(settings.DefaultAskPrompt)
+	f.askPrompt.SetText(ask.Prompt)
+	resetAskPrompt := widget.NewButton("Restore default prompt", func() {
+		f.askPrompt.SetText(settings.DefaultAskPrompt)
 	})
 
 	status := widget.NewLabel("")
@@ -204,22 +218,27 @@ func (f *form) summaryTab(w fyne.Window, s settings.Settings) fyne.CanvasObject 
 	)
 
 	return container.NewVScroll(container.NewVBox(
-		hint("Summaries are the only thing this app sends off your machine. "+
-			"Point the endpoint at any OpenAI-compatible server -- including one "+
-			"running locally, such as Ollama on http://localhost:11434/v1 -- to keep "+
-			"meetings on this computer."),
-		f.enabled,
-		widget.NewSeparator(),
+		hint("Summaries and questions are the only things this app sends off your "+
+			"machine. Point the endpoint at any OpenAI-compatible server -- including "+
+			"one running locally, such as Ollama on http://localhost:11434/v1 -- to "+
+			"keep meetings on this computer."),
 		fields,
 		hint("\"/chat/completions\" is appended to the endpoint. "+
 			"Setting "+settings.APIKeyEnv+" in the environment overrides the key stored here."),
 		container.NewHBox(test),
 		status,
 		widget.NewSeparator(),
-		widget.NewLabelWithStyle("Prompt", fyne.TextAlignLeading, fyne.TextStyle{Bold: true}),
+		widget.NewLabelWithStyle("Summaries", fyne.TextAlignLeading, fyne.TextStyle{Bold: true}),
+		f.enabled,
 		hint("Sent as the system prompt, with the transcript as the user message. Leave empty to use the default shown."),
 		f.prompt,
 		container.NewHBox(resetPrompt),
+		widget.NewSeparator(),
+		widget.NewLabelWithStyle("Questions", fyne.TextAlignLeading, fyne.TextStyle{Bold: true}),
+		hint("Used when you ask a question about a meeting. The transcript is sent "+
+			"first, then the question. Nothing is sent until you ask something."),
+		f.askPrompt,
+		container.NewHBox(resetAskPrompt),
 	))
 }
 
@@ -227,13 +246,12 @@ func (f *form) summaryTab(w fyne.Window, s settings.Settings) fyne.CanvasObject 
 // the form -- not the saved one, so the user can check a key before committing
 // it to disk.
 func (f *form) runTest(w fyne.Window, button *widget.Button, status *widget.Label) {
-	cfg := f.summary().Resolved()
+	cfg := f.endpoint().Resolved()
 
-	client, err := summarise.New(summarise.Config{
+	client, err := llm.New(llm.Config{
 		BaseURL: cfg.BaseURL,
 		Model:   cfg.Model,
 		APIKey:  cfg.APIKey,
-		Prompt:  "Reply with the single word: working.",
 		Timeout: testTimeout,
 	})
 	if err != nil {
@@ -245,7 +263,10 @@ func (f *form) runTest(w fyne.Window, button *widget.Button, status *widget.Labe
 	status.SetText("Contacting " + client.Endpoint() + "…")
 
 	go func() {
-		reply, err := client.Summarise(context.Background(), testTranscript)
+		reply, err := client.Ask(context.Background(), llm.Request{
+			System:  "Reply with the single word: working.",
+			Context: testTranscript,
+		})
 
 		// The reply arrives on this goroutine; every widget touched below
 		// belongs to the UI thread.
@@ -260,20 +281,18 @@ func (f *form) runTest(w fyne.Window, button *widget.Button, status *widget.Labe
 	}()
 }
 
-// summary reads the summary settings out of the form.
-func (f *form) summary() settings.Summary {
+// endpoint reads the endpoint settings out of the form.
+func (f *form) endpoint() settings.LLM {
 	timeout, err := strconv.Atoi(strings.TrimSpace(f.timeout.Text))
 	if err != nil || timeout <= 0 {
 		// An unparseable timeout falls back to the default rather than
 		// refusing to save; the field is an optional tweak, not a gate.
 		timeout = 0
 	}
-	return settings.Summary{
-		Enabled:        f.enabled.Checked,
+	return settings.LLM{
 		BaseURL:        strings.TrimSpace(f.baseURL.Text),
 		Model:          strings.TrimSpace(f.model.Text),
 		APIKey:         strings.TrimSpace(f.apiKey.Text),
-		Prompt:         strings.TrimSpace(f.prompt.Text),
 		TimeoutSeconds: timeout,
 	}
 }
@@ -287,7 +306,12 @@ func (f *form) apply(s settings.Settings) settings.Settings {
 	s.SaveAudio = f.saveAudio.Checked
 	s.Diarise = f.diarise.Checked
 	s.OutputDir = strings.TrimSpace(f.outputDir.Text)
-	s.Summary = f.summary()
+	s.LLM = f.endpoint()
+	s.Summary = settings.Summary{
+		Enabled: f.enabled.Checked,
+		Prompt:  strings.TrimSpace(f.prompt.Text),
+	}
+	s.Ask = settings.Ask{Prompt: strings.TrimSpace(f.askPrompt.Text)}
 	return s
 }
 
