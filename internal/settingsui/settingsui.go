@@ -26,6 +26,7 @@ import (
 	"meeting-recorder/internal/appicon"
 	"meeting-recorder/internal/llm"
 	"meeting-recorder/internal/settings"
+	"meeting-recorder/internal/uitheme"
 )
 
 // testTimeout is much shorter than a real summarisation: the test button is
@@ -46,6 +47,9 @@ func Run(configDir string) {
 	current := settings.Load(path)
 
 	a := fyneapp.New()
+	// Before any window is built: swapping the theme afterwards makes the
+	// window visibly reflow.
+	uitheme.Apply(a)
 	// Set on the app as well as the window: the app icon is what the desktop
 	// uses for the taskbar entry and the window switcher, and without it Fyne
 	// falls back to its own logo.

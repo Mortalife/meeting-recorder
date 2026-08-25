@@ -25,6 +25,7 @@ import (
 	"meeting-recorder/internal/ask"
 	"meeting-recorder/internal/meetings"
 	"meeting-recorder/internal/settings"
+	"meeting-recorder/internal/uitheme"
 )
 
 // Run opens the question window and blocks until it is closed. Problems the
@@ -33,6 +34,9 @@ func Run(configDir string) {
 	path := settings.Path(configDir)
 
 	a := fyneapp.New()
+	// Before any window is built: swapping the theme afterwards makes the
+	// window visibly reflow.
+	uitheme.Apply(a)
 	icon := appicon.Resource()
 	a.SetIcon(icon)
 
