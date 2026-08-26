@@ -63,11 +63,19 @@ func (a *App) Summarise(ctx context.Context, res recorder.Result) (string, error
 		return "", fmt.Errorf("summarise: %w", err)
 	}
 
+	// A failed headline must not cost the user the summary they waited for,
+	// so this is best-effort: no headline means the list falls back to the
+	// meeting's title, which is what it showed before.
+	headline, err := client.Ask(ctx, llm.Request{System: HeadlinePrompt, Context: text})
+	if err != nil {
+		headline = ""
+	}
+
 	// The name comes from internal/meetings, which is what looks for it later:
 	// writing one name and searching for another would leave every summary
 	// invisible to the question window's list.
 	path := filepath.Join(res.Dir, meetings.SummaryFile)
-	if err := os.WriteFile(path, []byte(summaryDocument(endpoint, text)), 0o644); err != nil {
+	if err := os.WriteFile(path, []byte(summaryDocument(endpoint, text, headline)), 0o644); err != nil {
 		return "", fmt.Errorf("write summary: %w", err)
 	}
 	return path, nil
@@ -81,11 +89,22 @@ func (a *App) setSummarising(on bool) {
 	a.emit()
 }
 
+// HeadlinePrompt asks for the line the meeting list is built from. It is a
+// second request against the summary rather than a section of the first,
+// because the one thing this line must never do is arrive wrapped in a
+// preamble, a heading or a bullet -- and asking for one line, about text that
+// is already short, is the cheapest way to get exactly one line.
+const HeadlinePrompt = `You are given the summary of a meeting.
+
+Reply with a single line of at most twelve words saying what the meeting was
+about, in the style of a subject line. No heading, no bullet, no quotation
+marks, no full stop, no preamble -- the line itself and nothing else.`
+
 // summaryDocument frames the model's reply. The model and endpoint are
 // recorded because a summary is a second-hand account of the meeting, and six
 // months later it matters which model wrote it.
-func summaryDocument(endpoint settings.LLM, text string) string {
-	return fmt.Sprintf("%s\n\n---\n\n_Summarised by `%s` via %s from the transcript in this folder._\n",
+func summaryDocument(endpoint settings.LLM, text, headline string) string {
+	return meetings.FrontMatter(headline) + fmt.Sprintf("%s\n\n---\n\n_Summarised by `%s` via %s from the transcript in this folder._\n",
 		text, endpoint.Model, endpoint.BaseURL)
 }
 

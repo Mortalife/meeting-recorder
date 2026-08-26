@@ -44,6 +44,11 @@ type Meeting struct {
 	Started time.Time
 	// HasSummary reports that summary.md was written.
 	HasSummary bool
+	// Headline is the one-line description of what the meeting was about,
+	// written into summary.md's front matter when it was summarised. It is
+	// empty for a meeting that has not been summarised, or was summarised by
+	// a version that did not write one.
+	Headline string
 }
 
 // Name is the session folder's name, which is what a user types to select it.
@@ -53,8 +58,20 @@ func (m Meeting) Name() string { return filepath.Base(m.Dir) }
 func (m Meeting) Path(name string) string { return filepath.Join(m.Dir, name) }
 
 // Label is a one-line description for a menu or a list.
+//
+// The headline is preferred over the title because the title is usually just
+// "Meeting": a list of times against what each meeting was actually about is
+// the only version of this list anyone can pick from without opening folders.
 func (m Meeting) Label() string {
-	return fmt.Sprintf("%s — %s", m.Started.Format("2 Jan 2006, 15:04"), m.Title)
+	return fmt.Sprintf("%s — %s", m.Started.Format("2 Jan 2006, 15:04"), m.Describe())
+}
+
+// Describe is the headline if the meeting has one, and the title otherwise.
+func (m Meeting) Describe() string {
+	if m.Headline != "" {
+		return m.Headline
+	}
+	return m.Title
 }
 
 // Transcript reads the readable transcript.
@@ -129,10 +146,69 @@ func describe(dir, name string) Meeting {
 			m.Started = info.ModTime()
 		}
 	}
-	if _, err := os.Stat(filepath.Join(dir, SummaryFile)); err == nil {
+	if data, err := os.ReadFile(filepath.Join(dir, SummaryFile)); err == nil {
 		m.HasSummary = true
+		m.Headline = Headline(string(data))
 	}
 	return m
+}
+
+// headlineKey is the front matter field holding the one-line summary.
+const headlineKey = "summary:"
+
+// Headline pulls the one-line summary out of a summary document's front
+// matter, or returns "" when there is none.
+//
+// The front matter is the YAML-looking block some Markdown tools expect --
+// "---", lines of "key: value", "---" -- but this reads only the one field it
+// wrote, rather than pretending to be a YAML parser: an unrecognised document
+// must degrade to no headline, never to a wrong one.
+func Headline(doc string) string {
+	rest, ok := strings.CutPrefix(strings.TrimLeft(doc, "\uFEFF \t\r\n"), "---")
+	if !ok {
+		return ""
+	}
+	rest = strings.TrimLeft(rest, " \t\r")
+	if !strings.HasPrefix(rest, "\n") {
+		return ""
+	}
+	for _, line := range strings.Split(rest, "\n") {
+		line = strings.TrimSpace(line)
+		if line == "---" {
+			return ""
+		}
+		if value, ok := strings.CutPrefix(line, headlineKey); ok {
+			return strings.TrimSpace(strings.Trim(strings.TrimSpace(value), `"`))
+		}
+	}
+	return ""
+}
+
+// FrontMatter renders a headline as a front matter block to sit at the top of
+// a summary document, or "" when there is no headline to record.
+func FrontMatter(headline string) string {
+	headline = tidy(headline)
+	if headline == "" {
+		return ""
+	}
+	// Quoted, and with any quotes in the text dropped, so a headline
+	// containing a colon cannot turn the block into something a real YAML
+	// reader would parse differently from Headline above.
+	return fmt.Sprintf("---\n%s %q\n---\n\n", headlineKey, strings.ReplaceAll(headline, `"`, ""))
+}
+
+// tidy reduces a model's reply to the one line it was asked for. A model told
+// to answer in a single line usually does, but the ones that do not add a
+// heading marker or a bullet, and a stray second paragraph must not end up
+// inside the front matter block.
+func tidy(headline string) string {
+	for _, line := range strings.Split(headline, "\n") {
+		line = strings.TrimSpace(strings.TrimLeft(strings.TrimSpace(line), "#*->\t "))
+		if line != "" {
+			return strings.Join(strings.Fields(line), " ")
+		}
+	}
+	return ""
 }
 
 // Latest is the most recent meeting.

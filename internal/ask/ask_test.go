@@ -170,3 +170,33 @@ func TestAnswerSurvivesAnUnwritableLog(t *testing.T) {
 		t.Error("the failure to log went unreported")
 	}
 }
+
+// The question window shows earlier exchanges, so History must return what
+// Answer logged -- and must not treat a meeting nobody has asked about as a
+// failure.
+func TestHistoryReturnsWhatWasLogged(t *testing.T) {
+	m := meeting(t, "Alice: we settled on 40 a seat.")
+
+	past, err := History(m)
+	if err != nil {
+		t.Fatalf("History on a fresh meeting: %v", err)
+	}
+	if past != "" {
+		t.Errorf("History = %q, want empty for a meeting with no questions", past)
+	}
+
+	cfg := endpoint(t, "Forty a seat.", nil)
+	if _, err := Answer(context.Background(), cfg, m, "what did we decide about pricing?"); err != nil {
+		t.Fatalf("Answer: %v", err)
+	}
+
+	past, err = History(m)
+	if err != nil {
+		t.Fatalf("History: %v", err)
+	}
+	for _, want := range []string{"what did we decide about pricing?", "Forty a seat."} {
+		if !strings.Contains(past, want) {
+			t.Errorf("History does not contain %q:\n%s", want, past)
+		}
+	}
+}

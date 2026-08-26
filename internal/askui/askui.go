@@ -62,10 +62,15 @@ type view struct {
 	submit   *widget.Button
 	status   *widget.Label
 	answer   *widget.RichText
+
+	// history shows questions.md for the selected meeting, so an answer
+	// someone already paid for is read again instead of asked again.
+	history     *widget.RichText
+	historyPane *fyne.Container
 }
 
 func (v *view) build() fyne.CanvasObject {
-	v.picker = widget.NewSelect(nil, nil)
+	v.picker = widget.NewSelect(nil, func(string) { v.selected() })
 	v.picker.PlaceHolder = "No meetings found"
 
 	v.question = widget.NewEntry()
@@ -83,6 +88,15 @@ func (v *view) build() fyne.CanvasObject {
 	v.answer = widget.NewRichTextFromMarkdown("")
 	v.answer.Wrapping = fyne.TextWrapWord
 
+	v.history = widget.NewRichTextFromMarkdown("")
+	v.history.Wrapping = fyne.TextWrapWord
+	v.historyPane = container.NewVBox(
+		widget.NewSeparator(),
+		widget.NewLabelWithStyle("Questions asked about this meeting", fyne.TextAlignLeading, fyne.TextStyle{Bold: true}),
+		v.history,
+	)
+	v.historyPane.Hide()
+
 	v.load()
 
 	top := container.NewVBox(
@@ -91,7 +105,42 @@ func (v *view) build() fyne.CanvasObject {
 		container.NewBorder(nil, nil, nil, v.submit, v.question),
 		widget.NewSeparator(),
 	)
-	return container.NewBorder(top, v.status, nil, nil, container.NewVScroll(v.answer))
+	// The answer and the earlier exchanges scroll together: they are one
+	// conversation about one meeting, and a pane each would leave both too
+	// short to read in a window this size.
+	body := container.NewVBox(v.answer, v.historyPane)
+	return container.NewBorder(top, v.status, nil, nil, container.NewVScroll(body))
+}
+
+// selected is the meeting the picker is on, or the zero Meeting when the list
+// is empty. Choosing one clears the last answer and shows that meeting's own
+// questions, so nothing on screen ever belongs to a different meeting.
+func (v *view) selected() (meetings.Meeting, bool) {
+	idx := v.picker.SelectedIndex()
+	if idx < 0 || idx >= len(v.found) {
+		return meetings.Meeting{}, false
+	}
+	m := v.found[idx]
+	v.answer.ParseMarkdown("")
+	v.status.SetText("")
+	v.showHistory(m)
+	return m, true
+}
+
+// showHistory fills the earlier-questions pane from the meeting's folder.
+func (v *view) showHistory(m meetings.Meeting) {
+	past, err := ask.History(m)
+	if err != nil {
+		// Not worth a dialog: the question can still be asked, and the status
+		// line is where this window says what it could not do.
+		v.status.SetText(err.Error())
+	}
+	v.history.ParseMarkdown(past)
+	if strings.TrimSpace(past) == "" {
+		v.historyPane.Hide()
+		return
+	}
+	v.historyPane.Show()
 }
 
 // load fills the picker from disk, newest first and already selected, so the
@@ -112,12 +161,28 @@ func (v *view) load() {
 	}
 
 	v.found = found
-	labels := make([]string, len(found))
-	for i, m := range found {
-		labels[i] = m.Label()
-	}
-	v.picker.Options = labels
+	v.picker.Options = pickerLabels(found)
 	v.picker.SetSelectedIndex(0)
+}
+
+// pickerLabels names each meeting in the list.
+//
+// Fyne's Select matches a selection back to an index by its text, so two
+// meetings sharing a label would be indistinguishable to it -- and asking
+// about the wrong meeting is the one mistake this window must not make. A
+// repeat is disambiguated by its folder name, which is unique by construction.
+func pickerLabels(found []meetings.Meeting) []string {
+	labels := make([]string, len(found))
+	seen := make(map[string]bool, len(found))
+	for i, m := range found {
+		label := m.Label()
+		if seen[label] {
+			label = fmt.Sprintf("%s (%s)", label, m.Name())
+		}
+		seen[label] = true
+		labels[i] = label
+	}
+	return labels
 }
 
 // fail puts the window into a state where nothing can be asked, and says why.
@@ -130,11 +195,10 @@ func (v *view) fail(err error) {
 
 // ask sends the question currently typed, against the meeting selected.
 func (v *view) ask() {
-	idx := v.picker.SelectedIndex()
-	if idx < 0 || idx >= len(v.found) {
+	meeting, ok := v.selected()
+	if !ok {
 		return
 	}
-	meeting := v.found[idx]
 
 	question := strings.TrimSpace(v.question.Text)
 	if question == "" {
@@ -166,7 +230,9 @@ func (v *view) ask() {
 				return
 			}
 			v.answer.ParseMarkdown(answer)
+			v.question.SetText("")
 			v.status.SetText("Saved to " + meeting.Path(ask.QuestionsFile))
+			v.showHistory(meeting)
 			if err != nil {
 				// The answer arrived but could not be filed. Say so without
 				// making it look like the question failed.

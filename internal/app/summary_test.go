@@ -4,6 +4,7 @@ import (
 	"strings"
 	"testing"
 
+	"meeting-recorder/internal/meetings"
 	"meeting-recorder/internal/recorder"
 	"meeting-recorder/internal/settings"
 )
@@ -83,7 +84,7 @@ func TestSummariseRejectsRecordingWithNoTranscript(t *testing.T) {
 // account, and later it matters what produced it.
 func TestSummaryDocumentRecordsProvenance(t *testing.T) {
 	endpoint := settings.LLM{Model: "llama3.1", BaseURL: "http://localhost:11434/v1"}
-	doc := summaryDocument(endpoint, "## Summary\nIt went well.")
+	doc := summaryDocument(endpoint, "## Summary\nIt went well.", "")
 
 	if !strings.HasPrefix(doc, "## Summary\nIt went well.") {
 		t.Error("the model's reply is not at the top of the document")
@@ -95,5 +96,30 @@ func TestSummaryDocumentRecordsProvenance(t *testing.T) {
 	}
 	if !strings.HasSuffix(doc, "\n") {
 		t.Error("document does not end with a newline")
+	}
+}
+
+// The meeting list is built from the headline, so a summary written with one
+// must carry it where internal/meetings looks for it.
+func TestSummaryDocumentCarriesHeadline(t *testing.T) {
+	endpoint := settings.LLM{Model: "llama3.1", BaseURL: "http://localhost:11434/v1"}
+	doc := summaryDocument(endpoint, "## Summary\nIt went well.", "Pricing agreed for the Q4 launch")
+
+	if got := meetings.Headline(doc); got != "Pricing agreed for the Q4 launch" {
+		t.Errorf("Headline(doc) = %q, want the headline written into it", got)
+	}
+	if !strings.Contains(doc, "## Summary\nIt went well.") {
+		t.Error("the front matter displaced the summary itself")
+	}
+}
+
+// A model that would not produce a headline must still produce a readable
+// summary: the list falls back to the meeting title, which is no worse than
+// before headlines existed.
+func TestSummaryDocumentWithoutHeadlineHasNoFrontMatter(t *testing.T) {
+	doc := summaryDocument(settings.LLM{Model: "m", BaseURL: "u"}, "## Summary", "")
+
+	if strings.HasPrefix(doc, "---") {
+		t.Error("an empty headline still wrote a front matter block")
 	}
 }

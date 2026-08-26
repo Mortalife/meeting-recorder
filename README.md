@@ -214,13 +214,31 @@ words rather than quoting them as fact. Speaker labels are passed through as
 they appear in `transcript.md`, so a diarised recording lets the model
 attribute action items to `Speaker 2`.
 
+A second, much shorter request then asks for a one-line description of the
+meeting, which is stored in `summary.md`'s front matter:
+
+```markdown
+---
+summary: "Pricing agreed for the Q4 launch"
+---
+```
+
+That line is what the meeting list shows against each time, so a folder full of
+`2026-08-25 1430 Meeting` is still readable. Meetings with no summary — or
+summarised before this existed — fall back to their folder title, and editing
+the line by hand changes what the list shows.
+
 ### Asking a question
 
 **Ask about a meeting…** in the tray opens a window listing every recorded
-meeting, newest first and already selected. Type a question, press Enter, and
-the transcript and the question go to the same endpoint. The answer appears in
-the window and is appended to `questions.md` in that meeting's folder, along
-with which model produced it.
+meeting by time and one-line summary, newest first and already selected. Type a
+question, press Enter, and the transcript and the question go to the same
+endpoint. The answer appears in the window and is appended to `questions.md` in
+that meeting's folder, along with which model produced it.
+
+Everything already asked about the selected meeting is shown below the answer,
+so a question someone has already paid for is read rather than asked again.
+Picking a different meeting swaps that list for its own.
 
 The same thing from a terminal:
 

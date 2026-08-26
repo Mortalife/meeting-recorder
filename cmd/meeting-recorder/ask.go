@@ -104,6 +104,12 @@ func listMeetings(dir string) error {
 		if m.HasSummary {
 			marker = "*"
 		}
+		// The folder name comes first because it is what -meeting takes; the
+		// headline is what says which one you want.
+		if m.Headline != "" {
+			fmt.Printf("%s %s — %s\n", marker, m.Name(), m.Headline)
+			continue
+		}
 		fmt.Printf("%s %s\n", marker, m.Name())
 	}
 	fmt.Fprintf(os.Stderr, "\n%d meetings in %s (* has a summary)\n", len(all), dir)

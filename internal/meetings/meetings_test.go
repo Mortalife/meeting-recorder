@@ -202,3 +202,77 @@ func TestLabelReadsAsADate(t *testing.T) {
 		t.Errorf("Label = %q", got)
 	}
 }
+
+// The picker shows what a meeting was about, falling back to its title.
+func TestLabelPrefersHeadline(t *testing.T) {
+	started := time.Date(2026, 8, 25, 14, 30, 0, 0, time.Local)
+	plain := Meeting{Dir: "/r/2026-08-25 1430 Meeting", Title: "Meeting", Started: started}
+	if got := plain.Label(); !strings.Contains(got, "Meeting") {
+		t.Errorf("Label() = %q, want the title when there is no headline", got)
+	}
+
+	plain.Headline = "Pricing agreed for the Q4 launch"
+	got := plain.Label()
+	if !strings.Contains(got, "Pricing agreed for the Q4 launch") {
+		t.Errorf("Label() = %q, want the headline", got)
+	}
+	if !strings.Contains(got, "14:30") {
+		t.Errorf("Label() = %q, want the time kept alongside the headline", got)
+	}
+}
+
+func TestHeadlineReadsFrontMatter(t *testing.T) {
+	cases := map[string]struct{ doc, want string }{
+		"quoted":                {"---\nsummary: \"Pricing agreed\"\n---\n\n## Summary\n", "Pricing agreed"},
+		"unquoted":              {"---\nsummary: Pricing agreed\n---\n", "Pricing agreed"},
+		"other keys":            {"---\nmodel: llama3.1\nsummary: Pricing agreed\n---\n", "Pricing agreed"},
+		"none":                  {"## Summary\nIt went well.\n", ""},
+		"empty block":           {"---\nmodel: llama3.1\n---\n", ""},
+		"rule not front matter": {"Some text\n\n---\n\nsummary: not this\n", ""},
+	}
+	for name, c := range cases {
+		if got := Headline(c.doc); got != c.want {
+			t.Errorf("%s: Headline() = %q, want %q", name, got, c.want)
+		}
+	}
+}
+
+// A headline that arrives as several lines, or dressed as a bullet, must not
+// break the block it is written into.
+func TestFrontMatterSurvivesAMessyHeadline(t *testing.T) {
+	block := FrontMatter("- Pricing: \"agreed\" for Q4\n\nand then some more prose")
+
+	if got := Headline(block); got != "Pricing: agreed for Q4" {
+		t.Errorf("Headline(FrontMatter(...)) = %q", got)
+	}
+	if strings.Count(block, "\n---") != 1 {
+		t.Errorf("block is not a single front matter section:\n%s", block)
+	}
+	if FrontMatter("   \n  ") != "" {
+		t.Error("a blank headline still produced a block")
+	}
+}
+
+// The picker reads the headline off disk, which is the only path that matters.
+func TestListReadsHeadlineFromSummary(t *testing.T) {
+	root := t.TempDir()
+	dir := write(t, root, "2026-08-25 1430 Meeting", "words", false)
+	if err := os.WriteFile(filepath.Join(dir, SummaryFile),
+		[]byte(FrontMatter("Pricing agreed for the Q4 launch")+"## Summary\n"), 0o644); err != nil {
+		t.Fatalf("write summary: %v", err)
+	}
+
+	all, err := List(root)
+	if err != nil {
+		t.Fatalf("List: %v", err)
+	}
+	if !all[0].HasSummary {
+		t.Error("HasSummary is false for a meeting with a summary")
+	}
+	if all[0].Headline != "Pricing agreed for the Q4 launch" {
+		t.Errorf("Headline = %q", all[0].Headline)
+	}
+	if all[0].Describe() != all[0].Headline {
+		t.Errorf("Describe() = %q, want the headline", all[0].Describe())
+	}
+}

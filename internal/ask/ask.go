@@ -25,6 +25,20 @@ import (
 // away is one someone else has to pay for again.
 const QuestionsFile = "questions.md"
 
+// History reads what has already been asked of a meeting, as the Markdown it
+// was logged in. A meeting with no questions yet is not an error: it is the
+// normal state of a meeting nobody has asked about, and returns "".
+func History(m meetings.Meeting) (string, error) {
+	data, err := os.ReadFile(m.Path(QuestionsFile))
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return "", nil
+		}
+		return "", fmt.Errorf("read %s: %w", QuestionsFile, err)
+	}
+	return strings.TrimSpace(string(data)), nil
+}
+
 // Answer asks the configured endpoint a question about one meeting, appends
 // the exchange to that meeting's questions.md, and returns the reply.
 //
