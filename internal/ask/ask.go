@@ -110,3 +110,52 @@ func record(m meetings.Meeting, endpoint settings.LLM, question, answer string) 
 	}
 	return nil
 }
+
+// Exchange is one logged question and the answer it received, as the Markdown
+// the pair was recorded in.
+type Exchange struct {
+	// Question is the heading text, which is what names the exchange on
+	// screen.
+	Question string
+	// Markdown is the whole section, heading included, so an exchange copied
+	// out of the window still says what was asked and what answered it.
+	Markdown string
+}
+
+// Exchanges splits a questions log into the exchanges it records, in the order
+// they were asked. Anything before the first question -- the file's title --
+// belongs to no exchange and is dropped.
+//
+// The split is by heading because record writes one "## question" section per
+// exchange, and that heading is the only structure the log is guaranteed to
+// have: an answer may contain anything a model chose to write, blank lines and
+// its own headings included.
+func Exchanges(history string) []Exchange {
+	var found []Exchange
+	var current *strings.Builder
+
+	flush := func() {
+		if current == nil {
+			return
+		}
+		section := strings.TrimSpace(current.String())
+		found = append(found, Exchange{
+			Question: strings.TrimSpace(strings.TrimPrefix(strings.SplitN(section, "\n", 2)[0], "## ")),
+			Markdown: section,
+		})
+	}
+
+	for _, line := range strings.Split(history, "\n") {
+		if strings.HasPrefix(line, "## ") {
+			flush()
+			current = &strings.Builder{}
+		}
+		if current == nil {
+			continue
+		}
+		current.WriteString(line)
+		current.WriteString("\n")
+	}
+	flush()
+	return found
+}

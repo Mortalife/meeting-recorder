@@ -200,3 +200,52 @@ func TestHistoryReturnsWhatWasLogged(t *testing.T) {
 		}
 	}
 }
+
+// The question window puts a copy button beside each earlier exchange, so
+// Exchanges must split the log the way record writes it -- including when an
+// answer contains headings of its own.
+func TestExchangesSplitsTheLogByQuestion(t *testing.T) {
+	log := strings.Join([]string{
+		"# Questions about Standup",
+		"",
+		"## What did we decide about pricing?",
+		"",
+		"_Asked 1 Jan 2026, 09:00._",
+		"",
+		"Nothing was decided.",
+		"",
+		"## Who is on call?",
+		"",
+		"### Rota",
+		"",
+		"Sam.",
+		"",
+	}, "\n")
+
+	found := Exchanges(log)
+	if len(found) != 2 {
+		t.Fatalf("Exchanges returned %d exchanges, want 2:\n%#v", len(found), found)
+	}
+	if found[0].Question != "What did we decide about pricing?" {
+		t.Errorf("first question = %q", found[0].Question)
+	}
+	if !strings.Contains(found[0].Markdown, "Nothing was decided.") {
+		t.Errorf("first exchange lost its answer:\n%s", found[0].Markdown)
+	}
+	if strings.Contains(found[0].Markdown, "Who is on call?") {
+		t.Errorf("first exchange ran into the second:\n%s", found[0].Markdown)
+	}
+	if !strings.Contains(found[1].Markdown, "### Rota") {
+		t.Errorf("a heading inside an answer split the exchange:\n%s", found[1].Markdown)
+	}
+	if strings.Contains(found[0].Markdown, "# Questions about") {
+		t.Errorf("the file title was kept:\n%s", found[0].Markdown)
+	}
+}
+
+// A meeting nobody has asked about has no exchanges, and that is not an error.
+func TestExchangesOfAnEmptyLog(t *testing.T) {
+	if found := Exchanges(""); len(found) != 0 {
+		t.Errorf("Exchanges(\"\") = %#v, want none", found)
+	}
+}

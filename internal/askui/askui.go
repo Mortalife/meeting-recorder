@@ -19,6 +19,7 @@ import (
 	"fyne.io/fyne/v2/container"
 	"fyne.io/fyne/v2/dialog"
 	"fyne.io/fyne/v2/layout"
+	"fyne.io/fyne/v2/theme"
 	"fyne.io/fyne/v2/widget"
 
 	"meeting-recorder/internal/appicon"
@@ -43,7 +44,7 @@ func Run(configDir string) {
 	w := a.NewWindow("Ask about a meeting")
 	w.SetIcon(icon)
 
-	v := &view{window: w, settingsPath: path}
+	v := &view{app: a, window: w, settingsPath: path}
 	w.SetContent(v.build())
 	w.Resize(fyne.NewSize(720, 640))
 	w.CenterOnScreen()
@@ -53,6 +54,7 @@ func Run(configDir string) {
 
 // view holds the widgets and the meetings they select between.
 type view struct {
+	app          fyne.App
 	window       fyne.Window
 	settingsPath string
 
@@ -63,9 +65,17 @@ type view struct {
 	status   *widget.Label
 	answer   *widget.RichText
 
+	// answerText is the answer as it arrived, before RichText turned the
+	// markdown into widgets: what the copy button puts on the clipboard.
+	answerText string
+	copyAnswer *widget.Button
+	answerPane *fyne.Container
+
 	// history shows questions.md for the selected meeting, so an answer
-	// someone already paid for is read again instead of asked again.
-	history     *widget.RichText
+	// someone already paid for is read again instead of asked again. It is
+	// rebuilt per meeting rather than refilled: each exchange carries its own
+	// copy button, so the widgets depend on what the log holds.
+	history     *fyne.Container
 	historyPane *fyne.Container
 }
 
@@ -85,11 +95,19 @@ func (v *view) build() fyne.CanvasObject {
 	v.status = widget.NewLabel("")
 	v.status.Wrapping = fyne.TextWrapWord
 
-	v.answer = widget.NewRichTextFromMarkdown("")
-	v.answer.Wrapping = fyne.TextWrapWord
+	v.answer = markdown("")
 
-	v.history = widget.NewRichTextFromMarkdown("")
-	v.history.Wrapping = fyne.TextWrapWord
+	v.copyAnswer = widget.NewButtonWithIcon("Copy", theme.ContentCopyIcon(), v.copy)
+	v.copyAnswer.Importance = widget.LowImportance
+	// The button sits above the answer rather than below it: an answer can be
+	// long, and the copy is wanted without scrolling to its end first.
+	v.answerPane = container.NewVBox(
+		container.NewBorder(nil, nil, nil, v.copyAnswer, layout.NewSpacer()),
+		v.answer,
+	)
+	v.answerPane.Hide()
+
+	v.history = container.NewVBox()
 	v.historyPane = container.NewVBox(
 		widget.NewSeparator(),
 		widget.NewLabelWithStyle("Questions asked about this meeting", fyne.TextAlignLeading, fyne.TextStyle{Bold: true}),
@@ -108,7 +126,7 @@ func (v *view) build() fyne.CanvasObject {
 	// The answer and the earlier exchanges scroll together: they are one
 	// conversation about one meeting, and a pane each would leave both too
 	// short to read in a window this size.
-	body := container.NewVBox(v.answer, v.historyPane)
+	body := container.NewVBox(v.answerPane, v.historyPane)
 	return container.NewBorder(top, v.status, nil, nil, container.NewVScroll(body))
 }
 
@@ -121,13 +139,45 @@ func (v *view) selected() (meetings.Meeting, bool) {
 		return meetings.Meeting{}, false
 	}
 	m := v.found[idx]
-	v.answer.ParseMarkdown("")
+	v.clearAnswer()
 	v.status.SetText("")
 	v.showHistory(m)
 	return m, true
 }
 
-// showHistory fills the earlier-questions pane from the meeting's folder.
+// showAnswer puts the reply on screen and makes it copyable.
+func (v *view) showAnswer(answer string) {
+	v.answerText = answer
+	v.answer.ParseMarkdown(answer)
+	v.answerPane.Show()
+}
+
+// clearAnswer empties the answer pane, so nothing on screen -- or on the
+// clipboard the button would fill -- belongs to an earlier question.
+func (v *view) clearAnswer() {
+	v.answerText = ""
+	v.answer.ParseMarkdown("")
+	v.answerPane.Hide()
+}
+
+// copy puts the answer on the system clipboard as the markdown that was
+// received, which is what pastes usefully into notes and chat.
+func (v *view) copy() {
+	v.copyText(v.answerText, "Answer copied to clipboard")
+}
+
+// copyText copies one block of Markdown and says on the status line what went
+// to the clipboard, since a copy is otherwise invisible.
+func (v *view) copyText(text, said string) {
+	if strings.TrimSpace(text) == "" {
+		return
+	}
+	v.app.Clipboard().SetContent(text)
+	v.status.SetText(said)
+}
+
+// showHistory rebuilds the earlier-questions pane from the meeting's folder,
+// one copyable block per exchange.
 func (v *view) showHistory(m meetings.Meeting) {
 	past, err := ask.History(m)
 	if err != nil {
@@ -135,12 +185,46 @@ func (v *view) showHistory(m meetings.Meeting) {
 		// line is where this window says what it could not do.
 		v.status.SetText(err.Error())
 	}
-	v.history.ParseMarkdown(past)
-	if strings.TrimSpace(past) == "" {
+
+	past = strings.TrimSpace(past)
+	exchanges := ask.Exchanges(past)
+	blocks := make([]fyne.CanvasObject, 0, len(exchanges))
+	for _, e := range exchanges {
+		blocks = append(blocks, v.historyBlock(e))
+	}
+	// A log that predates the "## question" format, or one hand-edited out of
+	// it, still deserves to be readable: show it whole rather than nothing.
+	if len(blocks) == 0 && past != "" {
+		blocks = append(blocks, markdown(past))
+	}
+	v.history.Objects = blocks
+	v.history.Refresh()
+
+	if len(blocks) == 0 {
 		v.historyPane.Hide()
 		return
 	}
 	v.historyPane.Show()
+}
+
+// historyBlock renders one earlier exchange with its own copy button.
+func (v *view) historyBlock(e ask.Exchange) fyne.CanvasObject {
+	copyIt := widget.NewButtonWithIcon("Copy", theme.ContentCopyIcon(), func() {
+		v.copyText(e.Markdown, fmt.Sprintf("Copied the answer to %q", e.Question))
+	})
+	copyIt.Importance = widget.LowImportance
+	// Same shape as the fresh answer above it: button top-right, text below.
+	return container.NewVBox(
+		container.NewBorder(nil, nil, nil, copyIt, layout.NewSpacer()),
+		markdown(e.Markdown),
+	)
+}
+
+// markdown is a read-only block of rendered Markdown, wrapped to the window.
+func markdown(text string) *widget.RichText {
+	r := widget.NewRichTextFromMarkdown(text)
+	r.Wrapping = fyne.TextWrapWord
+	return r
 }
 
 // load fills the picker from disk, newest first and already selected, so the
@@ -213,7 +297,7 @@ func (v *view) ask() {
 	v.submit.Disable()
 	v.question.Disable()
 	v.status.SetText(fmt.Sprintf("Asking %s about %s…", cfg.LLM.Resolved().Model, meeting.Title))
-	v.answer.ParseMarkdown("")
+	v.clearAnswer()
 
 	go func() {
 		answer, err := ask.Answer(context.Background(), cfg, meeting, question)
@@ -229,7 +313,7 @@ func (v *view) ask() {
 				v.status.SetText("Failed: " + err.Error())
 				return
 			}
-			v.answer.ParseMarkdown(answer)
+			v.showAnswer(answer)
 			v.question.SetText("")
 			v.status.SetText("Saved to " + meeting.Path(ask.QuestionsFile))
 			v.showHistory(meeting)
