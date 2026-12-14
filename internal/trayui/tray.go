@@ -11,6 +11,7 @@ import (
 
 	"meeting-recorder/internal/app"
 	"meeting-recorder/internal/audio"
+	"meeting-recorder/internal/notify"
 	"meeting-recorder/internal/paths"
 	"meeting-recorder/internal/recorder"
 	"meeting-recorder/internal/settings"
@@ -29,8 +30,12 @@ type Tray struct {
 	toggle   *systray.MenuItem
 	lastLine *systray.MenuItem
 	openDir  *systray.MenuItem
-	askAbout *systray.MenuItem
+	meetings *systray.MenuItem
 	settings *systray.MenuItem
+	// lastMeeting reports how the most recent meeting's processing ended
+	// and opens it. It is the notification's permanent twin: a notification
+	// missed while away from the desk is gone, and this is not.
+	lastMeeting *systray.MenuItem
 
 	saveAudio *systray.MenuItem
 	useMic    *systray.MenuItem
@@ -45,14 +50,22 @@ type Tray struct {
 
 	lastResultDir string
 
+	notifier *notify.Notifier
+	// processed carries the end of post-meeting processing into the loop,
+	// and open carries a click on a notification there: every menu change
+	// happens on the loop's goroutine.
+	processed chan app.Processed
+	open      chan string
+
 	// settingsDone reports that the settings window process has exited, which
 	// is when its changes become visible to us. nil means no window is open,
 	// which is also what stops a second one being launched.
 	settingsDone chan error
-	// askDone is the same for the question window. It has its own channel so
-	// the two can be open at once: a question about the last meeting and a
-	// change of model are unrelated, and neither should block the other.
-	askDone chan error
+	// meetingsDone is the same for the meetings window. It has its own
+	// channel so the two can be open at once: a question about the last
+	// meeting and a change of model are unrelated, and neither should block
+	// the other.
+	meetingsDone chan error
 }
 
 // deviceItem pairs a menu entry with the device it selects. An empty name
@@ -64,7 +77,12 @@ type deviceItem struct {
 
 // Run shows the tray icon and blocks until the user quits.
 func Run(a *app.App) {
-	t := &Tray{app: a}
+	t := &Tray{
+		app:       a,
+		notifier:  notify.New("Meeting Recorder", iconFile()),
+		processed: make(chan app.Processed, 4),
+		open:      make(chan string, 4),
+	}
 	t.idleIcon, t.recordingIcon = icons()
 	systray.Run(t.onReady, func() {})
 }
@@ -84,7 +102,9 @@ func (t *Tray) onReady() {
 	t.toggle = systray.AddMenuItem("Start recording", "Begin capturing and transcribing")
 	t.toggle.Disable() // enabled once the model is ready
 	t.openDir = systray.AddMenuItem("Open recordings folder", "Show saved transcripts")
-	t.askAbout = systray.AddMenuItem("Ask about a meeting…", "Put a question to the AI endpoint about a recorded meeting")
+	t.meetings = systray.AddMenuItem("Meetings…", "Browse recorded meetings: summaries, transcripts and questions")
+	t.lastMeeting = systray.AddMenuItem("", "Open the meeting that just finished")
+	t.lastMeeting.Hide()
 	t.settings = systray.AddMenuItem("Settings…", "Recording options and AI summaries")
 
 	systray.AddSeparator()
@@ -106,6 +126,7 @@ func (t *Tray) onReady() {
 	t.app.OnStatus(t.render)
 	t.app.OnLine(t.showLine)
 	t.app.OnNotice(func(msg string) { log.Println("notice:", msg) })
+	t.app.OnProcessed(func(p app.Processed) { t.processed <- p })
 
 	go func() {
 		if err := t.app.Prepare(context.Background()); err != nil {
@@ -155,11 +176,20 @@ func (t *Tray) loop(quit *systray.MenuItem) {
 		case <-t.openDir.ClickedCh:
 			t.onOpenDir()
 
-		case <-t.askAbout.ClickedCh:
-			t.onAsk()
+		case <-t.meetings.ClickedCh:
+			t.onMeetings("")
 
-		case err := <-t.askDone:
-			t.onAskClosed(err)
+		case <-t.lastMeeting.ClickedCh:
+			t.onMeetings(t.lastResultDir)
+
+		case dir := <-t.open:
+			t.onMeetings(dir)
+
+		case p := <-t.processed:
+			t.onProcessed(p)
+
+		case err := <-t.meetingsDone:
+			t.onMeetingsClosed(err)
 
 		case <-t.settings.ClickedCh:
 			t.onSettings()
@@ -221,13 +251,18 @@ func (t *Tray) onToggle() {
 		if res.TranscriptPath != "" {
 			t.lastResultDir = res.Dir
 			log.Printf("saved %d lines to %s", res.Lines, res.TranscriptPath)
-
-			// In the background: the transcript is already written, and the
-			// tray must not freeze for however long the endpoint takes.
+			label := "Last meeting: saved — open"
 			if t.app.SummaryEnabled() {
-				t.app.SummariseInBackground(res)
+				label = "Last meeting: summarising…"
 			}
+			t.lastMeeting.SetTitle(label)
+			t.lastMeeting.Show()
 		}
+		// In the background: the transcript is already written, and the tray
+		// must not freeze for however long the endpoint takes. It reports
+		// back through processed, whatever the outcome -- including a
+		// recording that failed to save, which the user must hear about.
+		t.app.ProcessInBackground(res, err)
 		return
 	}
 
@@ -275,33 +310,71 @@ func (t *Tray) onSettings() {
 	go func() { done <- cmd.Wait() }()
 }
 
-// onAsk opens the question window. Only one at a time, for the same reason as
-// the settings window: two of them would answer the same question twice and
-// append both to the same log.
-func (t *Tray) onAsk() {
-	if t.askDone != nil {
+// onMeetings opens the meetings window, on dir if one is given. Only one at a
+// time, for the same reason as the settings window: two of them could ask the
+// same question twice, or summarise the same meeting twice, and the second
+// would overwrite the first. A request while one is open is dropped -- the
+// open window refreshes itself, so the meeting is already in its list.
+func (t *Tray) onMeetings(dir string) {
+	if t.meetingsDone != nil {
 		return
 	}
-	cmd, err := launchWindow("-ask-window")
+	var extra []string
+	if dir != "" {
+		extra = []string{"-meeting", dir}
+	}
+	cmd, err := launchWindow("-meetings", extra...)
 	if err != nil {
-		log.Println("ask:", err)
+		log.Println("meetings:", err)
 		return
 	}
 
 	done := make(chan error, 1)
-	t.askDone = done
-	t.askAbout.Disable()
+	t.meetingsDone = done
+	t.meetings.Disable()
 	go func() { done <- cmd.Wait() }()
 }
 
-// onAskClosed re-enables the menu entry. Nothing is reloaded: the question
-// window writes only to the meeting's own folder, never to the settings.
-func (t *Tray) onAskClosed(err error) {
-	t.askDone = nil
-	t.askAbout.Enable()
+// onMeetingsClosed re-enables the menu entry. Nothing is reloaded: the
+// meetings window writes only to meetings' own folders, never to the settings.
+func (t *Tray) onMeetingsClosed(err error) {
+	t.meetingsDone = nil
+	t.meetings.Enable()
 	if err != nil {
-		log.Println("question window:", err)
+		log.Println("meetings window:", err)
 	}
+}
+
+// onProcessed tells the user that a meeting is ready, or that it is not.
+func (t *Tray) onProcessed(p app.Processed) {
+	msg := describeProcessed(p)
+	if p.Result.TranscriptPath != "" {
+		// Only for the meeting the menu entry currently names: a slow
+		// summary finishing after the next meeting stopped must not
+		// relabel the newer one.
+		if p.Result.Dir == t.lastResultDir {
+			t.lastMeeting.SetTitle(msg.menu)
+			t.lastMeeting.Show()
+		}
+		dir := p.Result.Dir
+		msg.note.OnOpen = func() { t.open <- dir }
+	}
+	if p.SummaryErr != nil {
+		log.Println("summary:", p.SummaryErr)
+	} else if p.Summarised {
+		log.Println("wrote summary to", p.Summary.Path)
+	}
+
+	if !t.app.Settings().Notify {
+		return
+	}
+	// Off the loop: a desktop with no notification service can take seconds
+	// to say so, and the menu must not freeze meanwhile.
+	go func() {
+		if err := t.notifier.Send(msg.note); err != nil {
+			log.Println("notify:", err)
+		}
+	}()
 }
 
 // onSettingsClosed adopts whatever the window wrote and brings the menu back

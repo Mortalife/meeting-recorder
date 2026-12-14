@@ -3,14 +3,9 @@ package app
 import (
 	"context"
 	"errors"
-	"fmt"
-	"os"
-	"path/filepath"
 
-	"meeting-recorder/internal/llm"
-	"meeting-recorder/internal/meetings"
 	"meeting-recorder/internal/recorder"
-	"meeting-recorder/internal/settings"
+	"meeting-recorder/internal/summary"
 )
 
 // SummaryEnabled reports whether a finished recording should be summarised.
@@ -23,62 +18,32 @@ func (a *App) SummaryEnabled() bool {
 }
 
 // Summarise sends a finished recording's transcript to the configured endpoint
-// and writes the reply next to it as summary.md, returning that path.
+// and writes the reply next to it as summary.md.
 //
 // It blocks, and can legitimately take minutes against a local model. Stop
 // deliberately does not call it: a summary is worth waiting for, but never at
 // the cost of the transcript already being safe on disk.
-func (a *App) Summarise(ctx context.Context, res recorder.Result) (string, error) {
+func (a *App) Summarise(ctx context.Context, res recorder.Result) (summary.Result, error) {
 	if res.TranscriptPath == "" {
-		return "", errors.New("this recording produced no transcript to summarise")
+		return summary.Result{}, errors.New("this recording produced no transcript to summarise")
 	}
 
 	a.mu.RLock()
-	endpoint := a.settings.LLM.Resolved()
-	prompt := a.settings.Summary.ResolvedPrompt()
+	cfg := a.settings
 	a.mu.RUnlock()
 
-	client, err := llm.New(llm.Config{
-		BaseURL: endpoint.BaseURL,
-		Model:   endpoint.Model,
-		APIKey:  endpoint.APIKey,
-		Timeout: endpoint.Timeout(),
+	// Flagged only once the request is on its way, so a misconfiguration,
+	// which fails instantly, never flickers "summarising" past the user.
+	flagged := false
+	defer func() {
+		if flagged {
+			a.setSummarising(false)
+		}
+	}()
+	return summary.Write(ctx, cfg, res.Dir, func() {
+		flagged = true
+		a.setSummarising(true)
 	})
-	if err != nil {
-		return "", err
-	}
-
-	transcript, err := os.ReadFile(res.TranscriptPath)
-	if err != nil {
-		return "", fmt.Errorf("read transcript: %w", err)
-	}
-
-	// Flagged from here rather than earlier so a misconfiguration, which fails
-	// instantly, never flickers "summarising" past the user.
-	a.setSummarising(true)
-	defer a.setSummarising(false)
-
-	text, err := client.Ask(ctx, llm.Request{System: prompt, Context: string(transcript)})
-	if err != nil {
-		return "", fmt.Errorf("summarise: %w", err)
-	}
-
-	// A failed headline must not cost the user the summary they waited for,
-	// so this is best-effort: no headline means the list falls back to the
-	// meeting's title, which is what it showed before.
-	headline, err := client.Ask(ctx, llm.Request{System: HeadlinePrompt, Context: text})
-	if err != nil {
-		headline = ""
-	}
-
-	// The name comes from internal/meetings, which is what looks for it later:
-	// writing one name and searching for another would leave every summary
-	// invisible to the question window's list.
-	path := filepath.Join(res.Dir, meetings.SummaryFile)
-	if err := os.WriteFile(path, []byte(summaryDocument(endpoint, text, headline)), 0o644); err != nil {
-		return "", fmt.Errorf("write summary: %w", err)
-	}
-	return path, nil
 }
 
 // setSummarising updates the flag and pushes a fresh status to the UI.
@@ -89,37 +54,37 @@ func (a *App) setSummarising(on bool) {
 	a.emit()
 }
 
-// HeadlinePrompt asks for the line the meeting list is built from. It is a
-// second request against the summary rather than a section of the first,
-// because the one thing this line must never do is arrive wrapped in a
-// preamble, a heading or a bullet -- and asking for one line, about text that
-// is already short, is the cheapest way to get exactly one line.
-const HeadlinePrompt = `You are given the summary of a meeting.
-
-Reply with a single line of at most twelve words saying what the meeting was
-about, in the style of a subject line. No heading, no bullet, no quotation
-marks, no full stop, no preamble -- the line itself and nothing else.`
-
-// summaryDocument frames the model's reply. The model and endpoint are
-// recorded because a summary is a second-hand account of the meeting, and six
-// months later it matters which model wrote it.
-func summaryDocument(endpoint settings.LLM, text, headline string) string {
-	return meetings.FrontMatter(headline) + fmt.Sprintf("%s\n\n---\n\n_Summarised by `%s` via %s from the transcript in this folder._\n",
-		text, endpoint.Model, endpoint.BaseURL)
+// Processed is the outcome of everything that happens to a meeting after the
+// recording stops. It is reported once, when there is nothing left to wait
+// for, so a UI can tell the user the meeting is ready -- or that it is not.
+type Processed struct {
+	Result recorder.Result
+	// StopErr carries problems from finishing the recording: a transcript
+	// that could not be written, audio dropped while the machine was busy.
+	// With a TranscriptPath it is a warning; without one the meeting is lost.
+	StopErr error
+	// Summarised reports that a summary was attempted.
+	Summarised bool
+	Summary    summary.Result
+	SummaryErr error
 }
 
-// SummariseInBackground runs Summarise without blocking the caller, reporting
-// the outcome through the notice callback. The tray uses it so stopping a
-// recording stays instant.
-func (a *App) SummariseInBackground(res recorder.Result) {
+// OnProcessed registers a callback for the end of post-meeting processing. Like
+// the others it is invoked from a background goroutine.
+func (a *App) OnProcessed(fn func(Processed)) { a.onProcessed = fn }
+
+// ProcessInBackground finishes a stopped recording -- summarising it if that
+// is switched on -- and then reports the outcome through OnProcessed. The tray
+// uses it so stopping a recording stays instant.
+func (a *App) ProcessInBackground(res recorder.Result, stopErr error) {
 	go func() {
-		path, err := a.Summarise(context.Background(), res)
-		if err != nil {
-			// A failed summary must never read as a failed recording, so this
-			// is a notice about an extra that did not happen.
-			a.notice(fmt.Sprintf("could not summarise the meeting: %v", err))
-			return
+		p := Processed{Result: res, StopErr: stopErr}
+		if res.TranscriptPath != "" && a.SummaryEnabled() {
+			p.Summarised = true
+			p.Summary, p.SummaryErr = a.Summarise(context.Background(), res)
 		}
-		a.notice("wrote summary to " + path)
+		if a.onProcessed != nil {
+			a.onProcessed(p)
+		}
 	}()
 }

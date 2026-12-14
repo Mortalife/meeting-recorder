@@ -21,6 +21,9 @@ type Settings struct {
 	SystemDevice string `json:"system_device,omitempty"`
 	OutputDir    string `json:"output_dir,omitempty"`
 	ASRThreads   int    `json:"asr_threads,omitempty"`
+	// Notify shows a desktop notification when a meeting has finished
+	// processing -- saved, summarised, or failed at either.
+	Notify bool `json:"notify"`
 
 	// LLM configures the AI endpoint. It is shared: summarising a finished
 	// meeting and asking a question about an old one are the same endpoint,
@@ -171,7 +174,7 @@ func (l LLM) Timeout() time.Duration {
 // Diarisation is off: it needs a second model, roughly half a gigabyte, and a
 // first run should not download it for someone who never asked for speakers.
 func Defaults() Settings {
-	return Settings{UseMic: true, UseSystem: true, SaveAudio: true}
+	return Settings{UseMic: true, UseSystem: true, SaveAudio: true, Notify: true}
 }
 
 // Load reads settings from path, falling back to defaults when the file is

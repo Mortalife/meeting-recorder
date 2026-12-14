@@ -118,6 +118,7 @@ type form struct {
 	useSystem *widget.Check
 	saveAudio *widget.Check
 	diarise   *widget.Check
+	notify    *widget.Check
 	outputDir *widget.Entry
 
 	baseURL *widget.Entry
@@ -149,6 +150,8 @@ func (f *form) recordingTab(s settings.Settings) fyne.CanvasObject {
 	f.saveAudio.SetChecked(s.SaveAudio)
 	f.diarise = widget.NewCheck("Identify speakers in the call audio", nil)
 	f.diarise.SetChecked(s.Diarise)
+	f.notify = widget.NewCheck("Notify me when a meeting has been saved and summarised", nil)
+	f.notify.SetChecked(s.Notify)
 
 	f.outputDir = widget.NewEntry()
 	f.outputDir.SetPlaceHolder("~/Meetings")
@@ -163,6 +166,9 @@ func (f *form) recordingTab(s settings.Settings) fyne.CanvasObject {
 		widget.NewSeparator(),
 		widget.NewForm(widget.NewFormItem("Save recordings to", f.outputDir)),
 		hint("Leave empty to use ~/Meetings."),
+		widget.NewSeparator(),
+		f.notify,
+		hint("A desktop notification when processing finishes, or fails -- including a summary that could not be written."),
 	))
 }
 
@@ -309,6 +315,7 @@ func (f *form) apply(s settings.Settings) settings.Settings {
 	s.UseSystem = f.useSystem.Checked
 	s.SaveAudio = f.saveAudio.Checked
 	s.Diarise = f.diarise.Checked
+	s.Notify = f.notify.Checked
 	s.OutputDir = strings.TrimSpace(f.outputDir.Text)
 	s.LLM = f.endpoint()
 	s.Summary = settings.Summary{

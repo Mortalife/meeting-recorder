@@ -1,13 +1,10 @@
-// Package uitheme dresses the Fyne windows in the host desktop's own clothes.
+// Package uitheme is the look of every Fyne window this program opens.
 //
-// Fyne draws every pixel itself, so out of the box its windows look identical
-// on every platform -- which on Windows reads as a port of a Linux program.
-// The fix is not to fight the renderer but to feed it the system's values: the
-// UI font the rest of the desktop is set in, the accent colour the user chose,
-// and the corner radii the platform's own controls use.
-//
-// Only Windows supplies these today; elsewhere Apply leaves Fyne's defaults
-// alone, which is what the Linux build already looks like.
+// It is the app's own palette and type scale (see palette.go), in light and
+// dark, following whichever the desktop uses. On top of that it feeds Fyne the
+// host's own values where the host has them: the UI font the rest of the
+// desktop is set in, the accent colour the user chose, and the corner radii
+// the platform's own controls use. Only Windows supplies these today.
 package uitheme
 
 import (
@@ -21,11 +18,16 @@ import (
 // called before any window is built so the first frame is already correct --
 // swapping the theme afterwards makes the window visibly reflow.
 func Apply(a fyne.App) {
-	l := systemLook()
-	if l == nil {
-		return
+	a.Settings().SetTheme(New())
+}
+
+// New returns the theme Apply installs, for callers that build their own app.
+func New() fyne.Theme {
+	t := &nativeTheme{Theme: theme.DefaultTheme()}
+	if l := systemLook(); l != nil {
+		t.look = *l
 	}
-	a.Settings().SetTheme(&nativeTheme{Theme: theme.DefaultTheme(), look: *l})
+	return t
 }
 
 // look is what a platform managed to read out of the system. Every field is
@@ -48,10 +50,9 @@ type look struct {
 	surfaceRadius float32
 }
 
-// nativeTheme overrides the handful of values worth overriding and defers
-// everything else -- icons, the colour palette, spacing -- to the embedded
-// Fyne theme, including the light/dark variant Fyne already reads from the
-// system.
+// nativeTheme answers colours and sizes from the app's palette, fonts and the
+// accent from the host where it supplied them, and defers everything else --
+// icons, chiefly -- to the embedded Fyne theme.
 type nativeTheme struct {
 	fyne.Theme
 	look look
@@ -85,6 +86,12 @@ func (t *nativeTheme) Font(style fyne.TextStyle) fyne.Resource {
 
 func (t *nativeTheme) Color(name fyne.ThemeColorName, v fyne.ThemeVariant) color.Color {
 	if t.look.accent != nil {
+		if name == theme.ColorNameSelection || name == theme.ColorNameFocus {
+			// Tints of the user's accent, at the palette's own strength.
+			r, g, b, _ := t.Color(theme.ColorNamePrimary, v).RGBA()
+			_, _, _, a := t.paletteColor(name, v).RGBA()
+			return color.NRGBA{R: uint8(r >> 8), G: uint8(g >> 8), B: uint8(b >> 8), A: uint8(a >> 8)}
+		}
 		accent := t.look.accent
 		if v == theme.VariantDark {
 			accent = lighten(accent)
@@ -98,6 +105,17 @@ func (t *nativeTheme) Color(name fyne.ThemeColorName, v fyne.ThemeVariant) color
 			// assumed to be white.
 			return contrastingText(accent)
 		}
+	}
+	return t.paletteColor(name, v)
+}
+
+func (t *nativeTheme) paletteColor(name fyne.ThemeColorName, v fyne.ThemeVariant) color.Color {
+	p := light
+	if v == theme.VariantDark {
+		p = dark
+	}
+	if c, ok := p[name]; ok {
+		return c
 	}
 	return t.Theme.Color(name, v)
 }
@@ -113,6 +131,9 @@ func (t *nativeTheme) Size(name fyne.ThemeSizeName) float32 {
 		if r := t.look.surfaceRadius; r > 0 {
 			return r
 		}
+	}
+	if s, ok := sizes[name]; ok {
+		return s
 	}
 	return t.Theme.Size(name)
 }

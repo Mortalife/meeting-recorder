@@ -12,6 +12,7 @@ import (
 	"meeting-recorder/internal/asr"
 	"meeting-recorder/internal/audio"
 	"meeting-recorder/internal/diar"
+	"meeting-recorder/internal/meetings"
 	"meeting-recorder/internal/vad"
 )
 
@@ -550,6 +551,13 @@ func (s *session) stop() (Result, error) {
 	if err != nil {
 		errs = append(errs, err)
 	}
+	// After the transcript, and only if it was written: a record describing a
+	// meeting with no transcript would list a meeting nobody can open.
+	if path != "" {
+		if err := meetings.WriteInfo(s.writer.dir, s.info(lines, duration, errs)); err != nil {
+			errs = append(errs, err)
+		}
+	}
 
 	return Result{
 		Dir:            s.writer.dir,
@@ -558,6 +566,39 @@ func (s *session) stop() (Result, error) {
 		Lines:          len(lines),
 		Speakers:       speakers,
 	}, errors.Join(errs...)
+}
+
+// info is the meeting's record as it stands when the recording stops. Problems
+// are recorded alongside the facts because a gap in the transcript is far
+// easier to understand with "dropped 4s of audio" written next to it.
+func (s *session) info(lines []Line, duration time.Duration, problems []error) meetings.Info {
+	info := meetings.Info{
+		Title:      s.writer.title,
+		Started:    s.writer.started,
+		Ended:      s.writer.started.Add(duration),
+		Duration:   meetings.Seconds(duration.Seconds()),
+		Utterances: len(lines),
+		Diarised:   s.diariser != nil,
+		AudioSaved: s.opts.SaveAudio,
+	}
+	if s.opts.UseMic {
+		info.Sources = append(info.Sources, "microphone")
+	}
+	if s.opts.UseSystem {
+		info.Sources = append(info.Sources, "system audio")
+	}
+	seen := map[string]bool{}
+	for _, line := range lines {
+		if who := label(line); !seen[who] {
+			seen[who] = true
+			info.Participants = append(info.Participants, who)
+		}
+	}
+	meetings.SortParticipants(info.Participants)
+	for _, err := range problems {
+		info.Problems = append(info.Problems, err.Error())
+	}
+	return info
 }
 
 // abort tears down a session that failed to start.

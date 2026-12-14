@@ -7,6 +7,7 @@
 package meetings
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -49,7 +50,18 @@ type Meeting struct {
 	// empty for a meeting that has not been summarised, or was summarised by
 	// a version that did not write one.
 	Headline string
+	// Summary is the state of the last attempt to summarise, from InfoFile.
+	// List reads only this and Duration from that file; Details reads the
+	// rest.
+	Summary SummaryStatus
+	// Duration is the recording's length, or zero for a meeting recorded
+	// before InfoFile existed.
+	Duration time.Duration
 }
+
+// Details reads everything known about the meeting: its record if it has one,
+// or what its transcript log says if it predates them.
+func (m Meeting) Details() (Info, error) { return ReadInfo(m.Dir) }
 
 // Name is the session folder's name, which is what a user types to select it.
 func (m Meeting) Name() string { return filepath.Base(m.Dir) }
@@ -149,6 +161,16 @@ func describe(dir, name string) Meeting {
 	if data, err := os.ReadFile(filepath.Join(dir, SummaryFile)); err == nil {
 		m.HasSummary = true
 		m.Headline = Headline(string(data))
+	}
+	// Only the recorded file, never the fallback: List runs on every refresh
+	// of the meetings window, and parsing every old transcript log to find a
+	// status none of them has would make that refresh scale with history.
+	if data, err := os.ReadFile(filepath.Join(dir, InfoFile)); err == nil {
+		var info Info
+		if json.Unmarshal(data, &info) == nil {
+			m.Summary = info.Summary
+			m.Duration = info.Duration.Duration()
+		}
 	}
 	return m
 }
@@ -277,4 +299,42 @@ func Root(configured string) (string, error) {
 		return configured, nil
 	}
 	return paths.RecordingsDir()
+}
+
+// Body is a summary document without its front matter: the part a person
+// reads. A document with no front matter is returned unchanged.
+func Body(doc string) string {
+	trimmed := strings.TrimLeft(doc, "\uFEFF \t\r\n")
+	rest, ok := strings.CutPrefix(trimmed, "---")
+	if !ok {
+		return doc
+	}
+	rest = strings.TrimLeft(rest, " \t\r")
+	if !strings.HasPrefix(rest, "\n") {
+		return doc
+	}
+	rest = rest[1:]
+	for {
+		line, after, found := strings.Cut(rest, "\n")
+		if strings.TrimSpace(line) == "---" {
+			return strings.TrimLeft(after, "\r\n")
+		}
+		if !found {
+			// Never closed: not front matter after all.
+			return doc
+		}
+		rest = after
+	}
+}
+
+// ReadSummary returns the summary's readable body, or "" when there is none.
+func (m Meeting) ReadSummary() (string, error) {
+	data, err := os.ReadFile(m.Path(SummaryFile))
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return "", nil
+		}
+		return "", fmt.Errorf("read summary: %w", err)
+	}
+	return strings.TrimSpace(Body(string(data))), nil
 }

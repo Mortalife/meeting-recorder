@@ -15,8 +15,8 @@ import (
 	"time"
 
 	"meeting-recorder/internal/app"
-	"meeting-recorder/internal/askui"
 	"meeting-recorder/internal/audio"
+	"meeting-recorder/internal/meetingsui"
 	"meeting-recorder/internal/paths"
 	"meeting-recorder/internal/recorder"
 	"meeting-recorder/internal/settings"
@@ -32,18 +32,29 @@ func main() {
 	// Subcommands are matched before the flags are parsed: "ask" has its own
 	// options, and none of the recorder's -mic/-diarise flags mean anything to
 	// it.
-	if len(os.Args) > 1 && os.Args[1] == "ask" {
-		if err := runAsk(os.Args[2:]); err != nil {
-			fatal(err)
+	if len(os.Args) > 1 {
+		var run func([]string) error
+		switch os.Args[1] {
+		case "ask":
+			run = runAsk
+		case "summarise", "summarize":
+			run = runSummarise
 		}
-		return
+		if run != nil {
+			if err := run(os.Args[2:]); err != nil {
+				fatal(err)
+			}
+			return
+		}
 	}
 
 	var (
 		showVersion = flag.Bool("version", false, "print the version and exit")
 		headless    = flag.Bool("headless", false, "record from the terminal instead of the system tray")
 		settingsWin = flag.Bool("settings", false, "open the settings window and exit")
-		askWin      = flag.Bool("ask-window", false, "open the question window and exit")
+		meetingsWin = flag.Bool("meetings", false, "open the meetings window and exit")
+		askWin      = flag.Bool("ask-window", false, "same as -meetings (kept for older launchers)")
+		meetingDir  = flag.String("meeting", "", "meeting folder for -meetings to open on")
 		title       = flag.String("title", "Meeting", "name for the recording (headless mode)")
 		outDir      = flag.String("out", "", "where to save recordings (default: ~/Meetings)")
 		modelDir    = flag.String("models", "", "model directory (default: user cache)")
@@ -59,19 +70,19 @@ func main() {
 		return
 	}
 
-	// The settings and question windows are their own processes -- these are
+	// The settings and meetings windows are their own processes -- these are
 	// the modes the tray re-executes itself in. Neither touches an audio
 	// device or a model, so they run before the engine is opened, and either
 	// can be launched by hand on a machine with no tray at all.
-	if *settingsWin || *askWin {
+	if *settingsWin || *meetingsWin || *askWin {
 		configDir, err := paths.ConfigDir()
 		if err != nil {
 			fatal(err)
 		}
-		if *askWin {
-			askui.Run(configDir)
-		} else {
+		if *settingsWin {
 			settingsui.Run(configDir)
+		} else {
+			meetingsui.Run(configDir, *meetingDir)
 		}
 		return
 	}
@@ -185,11 +196,11 @@ func runHeadless(a *app.App, title string) error {
 	// fresh one -- the request has its own timeout from the settings.
 	if res.TranscriptPath != "" && a.SummaryEnabled() {
 		log.Println("summarising…")
-		path, err := a.Summarise(context.Background(), res)
+		out, err := a.Summarise(context.Background(), res)
 		if err != nil {
 			log.Println("note:", err)
 		} else {
-			log.Println("wrote summary to", path)
+			log.Println("wrote summary to", out.Path)
 		}
 	}
 	return nil

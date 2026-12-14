@@ -25,6 +25,7 @@ Click **Start recording** in the tray. When you stop, you get a folder in
 2026-08-20 1430 Meeting/
 ├── transcript.md      readable transcript, timestamped
 ├── transcript.jsonl   one line per utterance, written as it is recognised
+├── meeting.json       length, participants, sources, and the summary's status
 ├── summary.md         AI summary of the meeting (optional)
 ├── questions.md       questions you asked about it, and the answers (optional)
 ├── microphone.wav     what you said        (optional)
@@ -112,7 +113,8 @@ The tray menu carries everything:
 | --- | --- |
 | **Start / Stop recording** | Toggles capture. The icon turns red while recording. |
 | **Open recordings folder** | Reveals the last session (or `~/Meetings`). |
-| **Ask about a meeting…** | Opens a window to put a question to the AI endpoint about any recorded meeting. |
+| **Meetings…** | Opens the meetings window: every recorded meeting with its summary, transcript, details and questions. |
+| **Last meeting: …** | Appears once a meeting stops. Says whether its summary is ready or failed, and opens it. |
 | **Settings…** | Opens the settings window: recording options, the AI endpoint, summaries and questions. |
 | **Record microphone** | Capture what you say. |
 | **Record system audio** | Capture what comes out of your speakers. |
@@ -199,6 +201,26 @@ does not block anything: the app stays ready, so you can start the next meeting
 while the last one is still being written up, and the status line then shows
 both.
 
+When processing finishes, a desktop notification says so: *Meeting summary
+ready* with the one-line headline, *Meeting saved, but the summary failed* with
+the reason, or just *Meeting saved* when summaries are off. On Linux, clicking it
+opens that meeting in the meetings window. The tray's **Last meeting** entry says
+the same thing and stays there after the notification is gone. Notifications can
+be switched off on the Recording tab of the settings window.
+
+To summarise a meeting again — because the first attempt failed, or to try a
+better model or prompt — open it in the meetings window and press **Summarise
+this meeting**, **Try again** or **Re-summarise**, or from a terminal:
+
+```console
+$ meeting-recorder summarise                     # the most recent meeting
+$ meeting-recorder summarise -meeting standup
+```
+
+This works whether or not automatic summaries are on: asking for one is the
+consent. The existing `summary.md` is only replaced once the new one has been
+written, so a retry that fails costs nothing.
+
 Any server speaking the `/chat/completions` shape works. Some endpoints:
 
 | Provider | Endpoint |
@@ -228,12 +250,32 @@ That line is what the meeting list shows against each time, so a folder full of
 summarised before this existed — fall back to their folder title, and editing
 the line by hand changes what the list shows.
 
+### The meetings window
+
+**Meetings…** in the tray opens a window with every recorded meeting down the
+left, newest first and grouped by day, named by its one-line headline and
+flagged where a summary failed or never ran. A search box narrows it by
+headline, title or date. The selected meeting is headed by its headline, when
+it ran, and who spoke, and has four tabs:
+
+- **Summary**: the rendered summary and which model wrote it, with copy and
+  **Re-summarise**. A summary in progress, a failed attempt (with the error and
+  **Try again**) or one that was interrupted shows as a notice above it.
+- **Transcript**: the transcript as a conversation, each speaker in their own
+  colour beside the time they spoke, with a copy button.
+- **Ask**: questions about the meeting, described below.
+- **Details**: date, start and end time, length, participants, utterance
+  count, which audio was captured, whether speakers were identified, and the
+  folder. Meetings recorded before `meeting.json` existed get what can be read
+  from their transcript log, marked as estimates.
+
+The window re-reads the recordings folder every few seconds, so a summary the
+tray finishes while the window is open appears without reopening it.
+
 ### Asking a question
 
-**Ask about a meeting…** in the tray opens a window listing every recorded
-meeting by time and one-line summary, newest first and already selected. Type a
-question, press Enter, and the transcript and the question go to the same
-endpoint. The answer appears in the window and is appended to `questions.md` in
+Pick a meeting in the meetings window, open **Ask**, type a question and press
+Enter. The transcript and the question go to the same endpoint. The answer appears in the window and is appended to `questions.md` in
 that meeting's folder, along with which model produced it.
 
 Everything already asked about the selected meeting is shown below the answer,
@@ -276,7 +318,8 @@ environment instead — it overrides whatever is stored.
 
 Summarisation runs in the background, after the transcript is already written.
 If the endpoint is unreachable, the key is wrong or the model errors, the
-failure is logged and no `summary.md` appears — the recording itself is never
+failure is recorded in `meeting.json`, reported by notification, and shown in
+the meetings window with the option to try again. The recording itself is never
 at risk. In headless mode it runs synchronously instead, since that process is
 about to exit. A transcript longer than ~200k characters (a very long meeting) is
 sent with its middle elided and the ends kept, since decisions tend to land at
@@ -327,8 +370,10 @@ loopback ─────┘   16 kHz mono f32  └─ segmenter ─┘      (int
 | `internal/app` | State machine shared by the tray and headless modes |
 | `internal/trayui` | Tray icon and menu |
 | `internal/settingsui` | Fyne settings window, run as its own process |
-| `internal/askui` | Fyne question window, run as its own process |
-| `internal/meetings` | Finds recorded meetings on disk and reads them back |
+| `internal/meetingsui` | Fyne meetings window, run as its own process |
+| `internal/meetings` | Finds recorded meetings on disk, reads them back, keeps `meeting.json` |
+| `internal/summary` | Writes a meeting's summary and records how the attempt went |
+| `internal/notify` | Desktop notifications from the tray (D-Bus, Windows toast, osascript) |
 | `internal/ask` | Answers a question about one meeting and logs the exchange |
 | `internal/llm` | OpenAI-compatible chat completions client |
 | `internal/appicon` | The window icon shared by both Fyne windows |
@@ -439,9 +484,10 @@ returns confident nonsense.
 
 ### The Fyne windows are separate processes
 
-`meeting-recorder -settings` and `meeting-recorder -ask-window` open the
-settings and question windows, and the tray launches exactly those when you
-click **Settings…** or **Ask about a meeting…**. Neither is a window inside the tray process
+`meeting-recorder -settings` and `meeting-recorder -meetings` open the
+settings and meetings windows, and the tray launches exactly those when you
+click **Settings…** or **Meetings…** (`-meetings -meeting <folder>` opens on one
+meeting, which is what a notification click does). Neither is a window inside the tray process
 because systray and Fyne each expect to own the main thread and its event
 loop, and on Windows they want different ones. Rather than restructure the
 tray's event loop around a dialog, the two processes share the settings file:

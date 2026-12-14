@@ -74,9 +74,10 @@ type App struct {
 	summarising bool
 	settings    settings.Settings
 
-	onStatus func(Status)
-	onLine   func(recorder.Line)
-	onNotice func(string)
+	onStatus    func(Status)
+	onLine      func(recorder.Line)
+	onNotice    func(string)
+	onProcessed func(Processed)
 }
 
 // New initialises the audio backend and loads persisted settings. The model is
