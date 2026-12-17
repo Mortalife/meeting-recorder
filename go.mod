@@ -5,7 +5,9 @@ go 1.24
 require (
 	fyne.io/fyne/v2 v2.8.0
 	fyne.io/systray v1.12.2
+	git.sr.ht/~jackmordaunt/go-toast/v2 v2.0.3
 	github.com/gen2brain/malgo v0.11.26
+	github.com/go-ole/go-ole v1.3.0
 	github.com/godbus/dbus/v5 v5.2.2
 	github.com/yalue/onnxruntime_go v1.35.0
 	golang.org/x/sys v0.30.0

@@ -3,9 +3,9 @@
 // The tray is built on systray, not Fyne, so it cannot borrow Fyne's
 // notifications; and the one notification worth sending -- "your meeting is
 // ready", or "it is not" -- is worth a click that opens the meeting, which
-// Fyne's do not offer. Each platform gets the simplest native route:
-// org.freedesktop.Notifications over D-Bus on Linux, a toast through
-// PowerShell on Windows, osascript on macOS.
+// Fyne's do not offer. Each platform gets its native route:
+// org.freedesktop.Notifications over D-Bus on Linux, WinRT toasts under the
+// app's own registered ID on Windows, osascript on macOS.
 package notify
 
 // Notification is one message to the user.
